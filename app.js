@@ -39,6 +39,14 @@ const OIL_TENSION_INTERFACIAL_MIN = 24;
 const OIL_RIGIDEZ_MIN = 30;
 const OIL_HUMEDAD_MAX = 35;
 const OIL_PCB_LIMITE_PPM = 50; // Res. 222 de 2011, MinAmbiente
+/** Criterios de REFERENCIA de M&A (brief v4.2); réplica de OIL_DENSIDAD_RANGO_ y oilExamenVisualCumple_ en Código.gs.
+ *  La densidad la confirma el ingeniero: CUMPLE si min <= valor < max. */
+const OIL_DENSIDAD_RANGO = { min: 0.84, max: 0.91 };
+function oilExamenVisualCumple_(text) {
+  var t = String(text == null ? '' : text).trim().toLowerCase();
+  if (!t) return false;
+  return /^(claro|limpio|brillante)/.test(t) && !/(turbi|sediment|con part|con impur)/.test(t);
+}
 
 const OIL_DGA_GASES = [
   { key: 'h2', label: 'Hidrógeno (H₂)' },
@@ -133,7 +141,7 @@ ApiError.prototype.constructor = ApiError;
  *  vuelve a fallar reintenta el MISMO payload, no uno nuevo. */
 var API_MAX_AUTO_RETRIES_ = 2;
 
-function callApi(action, method, payload, _retryCount) {
+function callApi(action, method, payload, _retryCount, opts) {
   _retryCount = _retryCount || 0;
   if (!state.token) {
     return Promise.reject(new ApiError(0, 'No hay una sesión activa (token ausente)'));
@@ -142,17 +150,27 @@ function callApi(action, method, payload, _retryCount) {
   var body = Object.assign({ action: action, token: state.token }, payload || {});
   var request;
 
+  // `opts.timeoutMs` (opcional): corta la espera y falla con un error claro en vez de dejar la pantalla esperando
+  // indefinidamente (brief v5.1). Sin `opts` el comportamiento es el de siempre (sin tiempo límite).
+  // `opts.onAttempt` (opcional) se llama al empezar CADA intento de la petición (incluidos los reintentos automáticos): así un
+  // aviso de «tarda» se cuenta por petición y no por la acción completa.
+  if (opts && opts.onAttempt) opts.onAttempt(_retryCount);
+  var ctrl = (opts && opts.timeoutMs && typeof AbortController !== 'undefined') ? new AbortController() : null;
+  var timeoutTimer = ctrl ? setTimeout(function () { ctrl.abort(); }, opts.timeoutMs) : null;
+  function clearTimeoutTimer_() { if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = null; } }
+
   if (method === 'GET') {
     var qs = Object.keys(body)
       .filter(function (k) { return body[k] !== undefined && body[k] !== null && typeof body[k] !== 'object'; })
       .map(function (k) { return encodeURIComponent(k) + '=' + encodeURIComponent(body[k]); })
       .join('&');
-    request = fetch(API_WEBHOOK_URL + '?' + qs, { method: 'GET' });
+    request = fetch(API_WEBHOOK_URL + '?' + qs, { method: 'GET', signal: ctrl ? ctrl.signal : undefined });
   } else {
     request = fetch(API_WEBHOOK_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
+      signal: ctrl ? ctrl.signal : undefined
     });
   }
 
@@ -165,6 +183,7 @@ function callApi(action, method, payload, _retryCount) {
       });
     })
     .then(function (json) {
+      clearTimeoutTimer_();
       if (json.status === 402) {
         showView('suspended');
         throw new ApiError(402, json.message || 'Servicio suspendido');
@@ -179,18 +198,26 @@ function callApi(action, method, payload, _retryCount) {
         throw new ApiError(403, json.message || 'Sesión inválida');
       }
       if (json.status >= 400) {
-        throw new ApiError(json.status, json.message || ('Error ' + json.status));
+        var statusErr = new ApiError(json.status, json.message || ('Error ' + json.status));
+        statusErr.data = json.data; // p. ej. el 409 de equipo duplicado trae el equipo existente
+        throw statusErr;
       }
       return json.data;
     })
     .catch(function (err) {
-      var apiErr = err instanceof ApiError ? err : new ApiError(0, 'No se pudo contactar el backend: ' + err.message);
+      var timedOut = !!(ctrl && ctrl.signal.aborted);
+      clearTimeoutTimer_();
+      var apiErr = err instanceof ApiError ? err
+        : (timedOut ? new ApiError(0, 'La respuesta tardó más de ' + Math.round(opts.timeoutMs / 1000) + ' s')
+          : new ApiError(0, 'No se pudo contactar el backend: ' + err.message));
       var responseReceived = !!(err instanceof ApiError && err.responseReceived);
       var isGet = method === 'GET';
-      var canRetry = apiErr.status === 0 && _retryCount < API_MAX_AUTO_RETRIES_ && (isGet || !responseReceived);
+      // Un tiempo agotado NO se reintenta solo (triplicaría la espera): la pantalla ofrece «Reintentar».
+      apiErr.timedOut = timedOut;
+      var canRetry = !timedOut && !(opts && opts.noRetry) && apiErr.status === 0 && _retryCount < API_MAX_AUTO_RETRIES_ && (isGet || !responseReceived);
       if (canRetry) {
         return new Promise(function (resolve) { setTimeout(resolve, 1200 * (_retryCount + 1)); })
-          .then(function () { return callApi(action, method, payload, _retryCount + 1); });
+          .then(function () { return callApi(action, method, payload, _retryCount + 1, opts); });
       }
       throw apiErr;
     });
@@ -272,7 +299,7 @@ function verdictBannerClass_(verdict) {
 
 function verdictPillClass_(verdict) {
   if ((verdict && verdict.indexOf('APROBADO') === 0) || verdict === 'No contaminado') return 'success';
-  if (verdict === 'RECHAZADO' || verdict === 'REQUIERE REGENERACIÓN / CAMBIO' || (verdict && verdict.indexOf('Contaminado') === 0)) return 'danger';
+  if (verdict === 'RECHAZADO' || verdict === 'NO APROBADO' || verdict === 'REQUIERE REGENERACIÓN / CAMBIO' || (verdict && verdict.indexOf('Contaminado') === 0)) return 'danger';
   if (verdict === 'OBSERVADO' || verdict === 'REQUIERE TERMOVACÍO') return 'warning';
   return 'neutral'; // incluye 'REGISTRADO' (solo DGA, sin veredicto propio) y 'Sin datos'
 }
@@ -289,7 +316,12 @@ function setStatus_(el, message, ok, isError) {
   if (!el) return;
   el.hidden = !message;
   el.textContent = message || '';
-  el.className = 'status-line' + (isError ? ' error' : (ok ? ' ok' : ''));
+  if (message && el.getAttribute('data-extra-class') === 'op-status') { // el aviso fijo se queda justo debajo de la barra superior (su alto cambia en celular)
+    var tbH = 0;
+    document.querySelectorAll('.topbar').forEach(function (tb) { tbH = Math.max(tbH, tb.offsetHeight); }); // hay varias barras (una por vista); solo la visible mide > 0
+    if (tbH) document.documentElement.style.setProperty('--topbar-h', (tbH + 6) + 'px');
+  }
+  el.className = 'status-line' + (el.getAttribute('data-extra-class') ? ' ' + el.getAttribute('data-extra-class') : '') + (isError ? ' error' : (ok ? ' ok' : ''));
 }
 
 /** Aviso no bloqueante (patrón local-first): informa el resultado de un guardado
@@ -356,6 +388,55 @@ function clearSession_() {
 // Navegación entre vistas
 // ---------------------------------------------------------------
 
+/** Confirmación DENTRO de la página (Promise<boolean>). Sustituye a confirm(): los diálogos nativos están bloqueados en algunos
+ *  navegadores (panel de Claude, navegadores integrados de apps) y entonces confirm() devuelve false sin mostrar nada. */
+function appConfirm_(message, okLabel) {
+  return new Promise(function (resolve) {
+    var backdrop = document.createElement('div');
+    backdrop.className = 'modal-backdrop open';
+    var box = document.createElement('div');
+    box.className = 'modal open';
+    box.setAttribute('role', 'dialog');
+    box.setAttribute('aria-modal', 'true');
+    box.innerHTML = '<div class="modal-body"><p style="margin:0; white-space:pre-line; line-height:1.45;"></p>' +
+      '<div style="display:flex; gap:8px; justify-content:flex-end; flex-wrap:wrap;">' +
+      '<button type="button" class="btn" data-act="no">Cancelar</button>' +
+      '<button type="button" class="btn primary" data-act="yes"></button></div></div>';
+    box.querySelector('p').textContent = message;
+    box.querySelector('[data-act="yes"]').textContent = okLabel || 'Aceptar';
+    function done(value) { backdrop.remove(); box.remove(); resolve(value); }
+    box.addEventListener('click', function (ev) {
+      var act = ev.target && ev.target.getAttribute && ev.target.getAttribute('data-act');
+      if (act) done(act === 'yes');
+    });
+    backdrop.addEventListener('click', function () { done(false); });
+    document.body.appendChild(backdrop);
+    document.body.appendChild(box);
+    box.querySelector('[data-act="yes"]').focus();
+  });
+}
+
+/** Aviso DENTRO de la página (un solo botón). Sustituye a appAlert_(): los diálogos nativos están bloqueados en el panel de Claude y en muchos navegadores integrados. */
+function appAlert_(message) {
+  return new Promise(function (resolve) {
+    var backdrop = document.createElement('div');
+    backdrop.className = 'modal-backdrop open';
+    var box = document.createElement('div');
+    box.className = 'modal open';
+    box.setAttribute('role', 'alertdialog');
+    box.setAttribute('aria-modal', 'true');
+    box.innerHTML = '<div class="modal-body"><p style="margin:0; white-space:pre-line; line-height:1.45;"></p>' +
+      '<div style="display:flex; gap:8px; justify-content:flex-end;"><button type="button" class="btn primary" data-act="ok">Entendido</button></div></div>';
+    box.querySelector('p').textContent = message;
+    function done() { backdrop.remove(); box.remove(); resolve(); }
+    box.addEventListener('click', function (ev) { if (ev.target && ev.target.getAttribute && ev.target.getAttribute('data-act')) done(); });
+    backdrop.addEventListener('click', done);
+    document.body.appendChild(backdrop);
+    document.body.appendChild(box);
+    box.querySelector('[data-act="ok"]').focus();
+  });
+}
+
 function showView(name) {
   // Requisitos de datos: Equipos exige un Cliente/Proyecto activo; las pruebas
   // exigen un equipo activo. En vez de bloquear con un alert() y redirigir a
@@ -377,6 +458,8 @@ function showView(name) {
   document.getElementById('screen-change-password').hidden = name !== 'change-password';
 
   if (name === 'login') {
+    // Cerrar sesión de verdad: el servidor deja de aceptar este token de inmediato (no espera a que venza la caché de sesión).
+    if (state.token) revokeSessionOnServer_(state.token);
     state.token = null;
     state.username = null;
     state.role = null;
@@ -387,6 +470,10 @@ function showView(name) {
     removeAdminNavAndPanel();
     removeRestrictedModuleNav_();
   }
+
+  // Salir del formulario del borrador que se estaba editando (por cualquier vía) termina esa edición: la próxima vez que se abra el formulario es una prueba NUEVA.
+  var editFormByType_ = { TTR: 'ttr-form', RESISTENCIA_DEVANADOS: 'winding-form', ACEITE_DIELECTRICO: 'oil-form', AISLAMIENTO: 'insulation-form' };
+  if (state.editingDraftTestId && editFormByType_[state.editingTestType] !== name) { finishEditingForm_(state.editingTestType); }
 
   ['sites', 'dashboard', 'detail', 'ttr-form', 'winding-form', 'oil-form', 'insulation-form', 'calibrations', 'documents', 'commercial', 'general-dashboard', 'admin'].forEach(function (v) {
     var el = document.getElementById('view-' + v);
@@ -409,6 +496,15 @@ function showView(name) {
   if (name === 'general-dashboard') { renderGeneralDashboardView_(); }
   if (name === 'calibrations') { renderCalibrationsView_(); }
   if (name === 'admin') { loadAdminUsersAndRender_(); }
+}
+
+/** Avisa al backend que esta sesión se cerró (acción logout): borra su validación guardada y revoca el token. Fire-and-forget:
+ *  si falla, la sesión igual se cierra localmente y la caché del servidor vence sola. */
+function revokeSessionOnServer_(token) {
+  try {
+    fetch(API_WEBHOOK_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ action: 'logout', token: token }), keepalive: true })
+      .catch(function () { /* se ignora */ });
+  } catch (e) { /* se ignora */ }
 }
 
 function viewNeedsSite_(name) {
@@ -684,7 +780,7 @@ function loadSitesAndShow_() {
     })
     .catch(function (err) {
       if (err.status === 402 || err.status === 403) return; // ya se mostró la pantalla correspondiente
-      if (!cached) alert('No se pudieron cargar los clientes/proyectos: ' + err.message);
+      if (!cached) appAlert_('No se pudieron cargar los clientes/proyectos: ' + err.message);
     });
 }
 
@@ -831,7 +927,12 @@ function handleEditSiteSubmit(e) {
 function handleDeleteSite_(id) {
   var site = state.sites.filter(function (s) { return s.id === id; })[0];
   if (!site) return;
-  if (!confirm('¿Eliminar "' + site.client_name + ' · ' + site.project_name + '"? Esta acción no se puede deshacer.')) return;
+  appConfirm_('¿Eliminar "' + site.client_name + ' · ' + site.project_name + '"? Esta acción no se puede deshacer.', 'Eliminar').then(function (ok) {
+    if (ok) runDeleteSite_(id);
+  });
+}
+
+function runDeleteSite_(id) {
   callApi('deleteSite', 'POST', { id: id })
     .then(function () {
       clearDraft_('mya_cache_sites');
@@ -839,7 +940,7 @@ function handleDeleteSite_(id) {
     })
     .catch(function (err) {
       if (err.status === 402 || err.status === 403) return;
-      alert('No se pudo eliminar: ' + err.message);
+      appAlert_('No se pudo eliminar: ' + err.message);
     });
 }
 
@@ -927,23 +1028,53 @@ function retryPendingSite_(id) {
     });
 }
 
+/** Brief v5.1 — la tabla «Transformadores» nunca debe quedar en «Cargando…» indefinido: pasados 15 s sin respuesta avisa que
+ *  tarda y ofrece «Reintentar»; si la carga falla (o pasa de 45 s) muestra el error con el mismo botón. */
+var DASHBOARD_SLOW_MS_ = 15000;
+var DASHBOARD_TIMEOUT_MS_ = 45000;
+function setDashboardMessage_(html, withRetry) {
+  var tbody = document.getElementById('dashboardRows');
+  if (!tbody) return;
+  tbody.innerHTML = '<tr><td colspan="5" class="empty-note">' + html +
+    (withRetry ? ' <button type="button" class="btn" style="margin-left:8px;" onclick="loadDashboardAndShow_()">Reintentar</button>' : '') + '</td></tr>';
+}
+
 function loadDashboardAndShow_() {
   if (!state.currentSiteId) return showView('sites');
 
-  var cacheKey = 'mya_cache_transformers_' + state.currentSiteId;
+  var siteId = state.currentSiteId;
+  var cacheKey = 'mya_cache_transformers_' + siteId;
   var cached = loadDraft_(cacheKey);
   if (cached) { state.transformers = cached; renderDashboard(); }
+  else setDashboardMessage_('Cargando…', false);
   showView('dashboard');
 
-  return callApi('listTransformers', 'GET', { site_id: state.currentSiteId })
+  // Sin lista a la vista (no hay caché): si la respuesta tarda, se dice claramente en vez de seguir en «Cargando…».
+  // El aviso se cuenta POR PETICIÓN: el reloj arranca en cada intento de listTransformers (no incluye otras llamadas) y se
+  // detiene cuando esa petición responde o falla.
+  var slowTimer = null;
+  function startSlowTimer_() {
+    clearTimeout(slowTimer);
+    if (cached) return;
+    slowTimer = setTimeout(function () {
+      if (state.currentSiteId === siteId) setDashboardMessage_('La carga está tardando. Puedes esperar o reintentar.', true);
+    }, DASHBOARD_SLOW_MS_);
+  }
+
+  return callApi('listTransformers', 'GET', { site_id: siteId }, 0, { timeoutMs: DASHBOARD_TIMEOUT_MS_, onAttempt: startSlowTimer_ })
     .then(function (transformers) {
+      clearTimeout(slowTimer);
+      if (state.currentSiteId !== siteId) return;
       state.transformers = transformers || [];
       saveDraft_(cacheKey, state.transformers);
       renderDashboard();
     })
     .catch(function (err) {
+      clearTimeout(slowTimer);
       if (err.status === 402 || err.status === 403) return; // ya se mostró la pantalla correspondiente
-      if (!cached) alert('No se pudieron cargar los transformadores: ' + err.message);
+      if (state.currentSiteId !== siteId) return;
+      if (!cached) setDashboardMessage_('No se pudieron cargar los transformadores: ' + escapeHtml_(err.message || 'error desconocido') + '.', true);
+      else showToast_('No se pudo actualizar la lista de equipos: ' + (err.message || 'error desconocido'), 'error');
     });
 }
 
@@ -960,6 +1091,184 @@ function readFileAsBase64_(fileInput) {
     };
     reader.onerror = function () { reject(new Error('No se pudo leer el archivo')); };
     reader.readAsDataURL(file);
+  });
+}
+
+/** Fecha de toma (YYYY-MM-DD) leída de los metadatos EXIF de un JPEG (DateTimeOriginal, o DateTime si falta); null si
+ *  no hay EXIF. Se lee del archivo ORIGINAL: el re-dibujo en canvas quita los metadatos. */
+function readExifDate_(file) {
+  if (!file || file.type !== 'image/jpeg' || !file.slice) return Promise.resolve(null);
+  return file.slice(0, 131072).arrayBuffer().then(function (buf) {
+    try {
+      var v = new DataView(buf);
+      if (v.getUint16(0) !== 0xFFD8) return null;
+      var off = 2;
+      while (off + 4 < v.byteLength) {
+        var marker = v.getUint16(off), len = v.getUint16(off + 2);
+        if (marker === 0xFFE1 && v.getUint32(off + 4) === 0x45786966) {
+          var tiff = off + 10, little = v.getUint16(tiff) === 0x4949;
+          var u16 = function (o) { return v.getUint16(o, little); }, u32 = function (o) { return v.getUint32(o, little); };
+          var findTag = function (ifd, tag) {
+            var n = u16(tiff + ifd);
+            for (var i = 0; i < n; i++) { var e = tiff + ifd + 2 + 12 * i; if (u16(e) === tag) return e; }
+            return -1;
+          };
+          var readDate = function (e) {
+            var p = tiff + u32(e + 8), s = '';
+            for (var k = 0; k < 10; k++) s += String.fromCharCode(v.getUint8(p + k));
+            return /^\d{4}:\d{2}:\d{2}$/.test(s) ? s.replace(/:/g, '-') : null;
+          };
+          var ifd0 = u32(tiff + 4);
+          var exifPtr = findTag(ifd0, 0x8769);
+          if (exifPtr !== -1) { var e1 = findTag(u32(exifPtr + 8), 0x9003); if (e1 !== -1) return readDate(e1); }
+          var e2 = findTag(ifd0, 0x0132);
+          return e2 !== -1 ? readDate(e2) : null;
+        }
+        off += 2 + len;
+      }
+    } catch (err) { /* sin EXIF legible: se usa la fecha de carga */ }
+    return null;
+  }).catch(function () { return null; });
+}
+
+/** Foto de placa (BRIEF 2026-10-26): se procesa en el navegador ANTES de subirla — respeta la orientación EXIF (las verticales
+ *  de celular salen giradas si no), baja el lado largo a 1600 px y la guarda como JPEG de ≤ ≈330 KB (a 1200 px/140 KB la letra
+ *  pequeña de una placa real se pierde); el re-dibujo en canvas quita el EXIF. Con archivos enormes (> 6 MB) se decodifica
+ *  ya reducido (createImageBitmap con resizeWidth) para no cargar los 48 MP completos. `fecha` solo viene si el archivo trae
+ *  fecha EXIF (marcada " exif"); si no, el servidor registra la fecha de carga. Nunca se usa la fecha de modificación. */
+var PLATE_MAX_SIDE_PX_ = 1600;
+var PLATE_MAX_BYTES_ = 330 * 1024;
+var PLATE_BIG_FILE_BYTES_ = 6 * 1024 * 1024;
+
+function plateUserError_(msg) { var e = new Error(msg); e.plateUserMessage = true; return e; }
+
+function preparePlatePhoto_(file) {
+  var known = /^image\/(jpeg|png|webp)$/i.test(file.type || '') || /\.(jpe?g|png|webp)$/i.test(file.name || '');
+  function loadImageElement_(f) {
+    return new Promise(function (resolve, reject) {
+      var url = URL.createObjectURL(f);
+      var img = new Image();
+      img.onload = function () { URL.revokeObjectURL(url); resolve(img); };
+      img.onerror = function () { URL.revokeObjectURL(url); reject(new Error('decode')); };
+      img.src = url;
+    });
+  }
+  function decode_() {
+    if (!window.createImageBitmap) return loadImageElement_(file);
+    var opts = { imageOrientation: 'from-image' };
+    if (file.size > PLATE_BIG_FILE_BYTES_) { opts.resizeWidth = PLATE_MAX_SIDE_PX_; opts.resizeQuality = 'high'; }
+    return createImageBitmap(file, opts).catch(function () {
+      // sin resizeWidth o sin soporte: último recurso, solo si el archivo no es gigante
+      if (file.size > 30 * 1024 * 1024) throw new Error('decode');
+      return createImageBitmap(file, { imageOrientation: 'from-image' }).catch(function () { return loadImageElement_(file); });
+    });
+  }
+  return readExifDate_(file).then(function (exifDate) {
+    return decode_().catch(function () {
+      throw plateUserError_(known
+        ? 'No se pudo procesar la foto (muy grande para este dispositivo o dañada). Use una foto más pequeña.'
+        : 'Formato no compatible; use JPG o PNG.');
+    }).then(function (img) {
+      var w = img.width, h = img.height;
+      var longSide = Math.min(PLATE_MAX_SIDE_PX_, Math.max(w, h));
+      var dataUrl = null, cw = w, ch = h;
+      // Calidad 0,85; si el JPEG pasa de ≈330 KB se baja la calidad y, al llegar a 0,55, el tamaño.
+      for (var attempt = 0; attempt < 12; attempt++) {
+        var scale = Math.min(1, longSide / Math.max(w, h));
+        cw = Math.max(1, Math.round(w * scale)); ch = Math.max(1, Math.round(h * scale));
+        var canvas = document.createElement('canvas');
+        canvas.width = cw; canvas.height = ch;
+        var ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, cw, ch);
+        ctx.drawImage(img, 0, 0, cw, ch);
+        var quality = Math.max(0.55, 0.85 - 0.05 * attempt);
+        dataUrl = canvas.toDataURL('image/jpeg', quality);
+        if (dataUrl.length * 0.75 <= PLATE_MAX_BYTES_) break;
+        if (quality <= 0.55) longSide = Math.max(800, Math.round(longSide * 0.9));
+      }
+      var ratio = cw / ch;
+      return {
+        base64: dataUrl.substring(dataUrl.indexOf(',') + 1), mimeType: 'image/jpeg', dataUrl: dataUrl,
+        fecha: exifDate ? exifDate + ' exif' : null, width: cw, height: ch,
+        warning: (ratio < 0.5 || ratio > 2.0) ? 'Foto muy alargada; encuadre el transformador.'
+          : (ratio < 0.9 ? 'Foto vertical: en el informe sale pequeña, con bandas grises a los lados. Mejor tómela con el celular acostado (horizontal).' : '')
+      };
+    });
+  });
+}
+
+/** Foto lista para subir: la ya preparada por la vista previa, o (sin vista previa) la procesa ahora. null si no hay archivo. */
+function readPlatePhoto_(fileInput) {
+  var file = fileInput.files && fileInput.files[0];
+  if (!file) return Promise.resolve(null);
+  if (fileInput.__plateReady) return Promise.resolve(fileInput.__plateReady);
+  return preparePlatePhoto_(file);
+}
+
+function clearPlatePreview_(inputId) {
+  var input = document.getElementById(inputId), box = document.getElementById(inputId + 'Preview');
+  if (input) { input.__plateReady = null; input.__plateToken = (input.__plateToken || 0) + 1; }
+  if (box) { box.hidden = true; box.innerHTML = ''; }
+}
+
+/** Vista previa con el MISMO recuadro del informe (4:3, ≈ 173 × 129 pt, fondo gris claro) y la misma regla de ajuste. */
+function handlePlatePhotoChange_(input) {
+  var box = document.getElementById(input.id + 'Preview');
+  input.__plateReady = null;
+  if (!box) return;
+  var file = input.files && input.files[0];
+  if (!file) { box.hidden = true; box.innerHTML = ''; return; }
+  box.hidden = false;
+  box.innerHTML = '<div class="plate-preview-msg">Procesando la foto…</div>';
+  var token = (input.__plateToken = (input.__plateToken || 0) + 1);
+  preparePlatePhoto_(file).then(function (res) {
+    if (input.__plateToken !== token) return;
+    input.__plateReady = res;
+    box.innerHTML = '<div class="plate-preview-box"><img alt="Vista previa de la foto del transformador" src="' + res.dataUrl + '"></div>' +
+      '<div class="plate-preview-cap">Así saldrá en el informe</div>' +
+      (res.warning ? '<div class="plate-preview-warn">' + escapeHtml_(res.warning) + '</div>' : '') +
+      '<label class="plate-preview-confirm"><input type="checkbox" id="' + input.id + 'Confirm"> Confirmo que la foto corresponde a este transformador y se ve con claridad</label>';
+  }).catch(function (err) {
+    if (input.__plateToken !== token) return;
+    input.value = '';
+    input.__plateReady = null;
+    box.innerHTML = '<div class="plate-preview-err">' + escapeHtml_((err && err.plateUserMessage) ? err.message : 'No se pudo leer la foto. Use JPG o PNG.') + '</div>';
+  });
+}
+
+/** Mensaje si el formulario NO debe enviarse todavía por la foto (sin confirmar o sin procesar); '' si todo está bien. */
+function platePhotoSubmitBlock_(inputId) {
+  var input = document.getElementById(inputId);
+  if (!input || !(input.files && input.files[0])) return '';
+  if (!input.__plateReady) return 'La foto del transformador aún se está procesando o no es válida: espere la vista previa o quítela.';
+  var chk = document.getElementById(inputId + 'Confirm');
+  if (chk && !chk.checked) return 'Confirme la vista previa de la foto del transformador (marque la casilla) o quite la foto.';
+  return '';
+}
+
+document.addEventListener('change', function (ev) {
+  var t = ev.target;
+  if (t && (t.id === 'newTrfPlatePhoto' || t.id === 'editTrfPlatePhoto')) handlePlatePhotoChange_(t);
+});
+document.addEventListener('reset', function () {
+  setTimeout(function () { clearPlatePreview_('newTrfPlatePhoto'); clearPlatePreview_('editTrfPlatePhoto'); }, 0);
+});
+
+/** Certificar Pruebas Eléctricas: si el equipo no tiene foto (o no carga), el servidor responde 409 y se pide confirmación explícita. */
+function certifyElectricalConfirmingPhoto_(payload) {
+  return callApi('certifyElectricalReport', 'POST', payload, 0, { timeoutMs: PDF_TIMEOUT_MS_, noRetry: true }).catch(function (err) {
+    if (err && err.status === 409 && /foto del transformador/i.test(err.message || '')) {
+      return appConfirm_(err.message + '\n\n¿Generar el informe de todos modos, sin foto del transformador?', 'Generar sin foto').then(function (ok) {
+        if (!ok) {
+          var cancelled = new Error('Generación cancelada: falta la foto del transformador.');
+          cancelled.status = 0;
+          throw cancelled;
+        }
+        return callApi('certifyElectricalReport', 'POST', Object.assign({}, payload, { confirm_sin_foto: true }), 0, { timeoutMs: PDF_TIMEOUT_MS_, noRetry: true });
+      });
+    }
+    throw err;
   });
 }
 
@@ -983,7 +1292,20 @@ function resolveSiteLabel_(siteId) {
 
 function handleCreateTransformerSubmit(e) {
   e.preventDefault();
-  if (!state.currentSiteId) { alert('Selecciona primero un Cliente/Proyecto.'); return; }
+  if (!state.currentSiteId) { appAlert_('Selecciona primero un Cliente/Proyecto.'); return; }
+  var plateBlock = platePhotoSubmitBlock_('newTrfPlatePhoto');
+  if (plateBlock) { appAlert_(plateBlock); return; }
+  // Ninguna prueba ofertada marcada: se avisa y se deja continuar (sin ellas no se podrá generar el informe eléctrico).
+  var algunaOfertada = ['newTrfTtrOfertado', 'newTrfDevanadosOfertado', 'newTrfAislamientoOfertado'].some(function (id) { return document.getElementById(id).checked; });
+  if (!algunaOfertada && !state.noOfertadaConfirmada_) {
+    appConfirm_('¿No se ofertó ninguna prueba? Sin ellas no se podrá generar el informe. Puedes marcarlas ahora, o después en «Editar equipo».', 'Continuar sin pruebas').then(function (ok) {
+      if (!ok) return;
+      state.noOfertadaConfirmada_ = true;
+      handleCreateTransformerSubmit({ preventDefault: function () {} });
+      state.noOfertadaConfirmada_ = false;
+    });
+    return;
+  }
 
   var serial = document.getElementById('newTrfSerial').value.trim();
   var manufacturer = document.getElementById('newTrfManufacturer').value.trim();
@@ -1016,7 +1338,19 @@ function handleCreateTransformerSubmit(e) {
     setStatus_(status, 'Posición actual del conmutador debe ser un número entre 1 y ' + effectiveTapCount, false, true);
     return;
   }
+  // Brief v5.1: un solo envío a la vez — el botón queda deshabilitado con «Guardando…» hasta que el servidor responde,
+  // para que una segunda pulsación no duplique el equipo.
+  if (state.creatingTransformer) return;
   var btn = document.getElementById('createTransformerBtn');
+  var btnLabel = btn.textContent;
+  state.creatingTransformer = true;
+  btn.disabled = true;
+  btn.textContent = 'Guardando…';
+  function finishCreate_() {
+    state.creatingTransformer = false;
+    btn.disabled = false;
+    btn.textContent = btnLabel;
+  }
   var siteId = state.currentSiteId;
   setStatus_(status, '', false);
 
@@ -1069,7 +1403,7 @@ function handleCreateTransformerSubmit(e) {
   renderDashboard();
   // La foto se lee ANTES del reset(): reset() vacía el <input type=file> y la
   // cadena asíncrona de abajo ya no encontraría el archivo (foto de placa perdida).
-  var platePhotoPromise = readFileAsBase64_(document.getElementById('newTrfPlatePhoto'));
+  var platePhotoPromise = readPlatePhoto_(document.getElementById('newTrfPlatePhoto'));
   platePhotoPromise.catch(function () { /* el error real se maneja cuando la cadena la consume */ });
   document.getElementById('createTransformerForm').reset();
 
@@ -1079,37 +1413,47 @@ function handleCreateTransformerSubmit(e) {
     if (state.currentSiteId === siteId) renderDashboard();
   }
 
-  checkSerialExists_(serial)
-    .then(function (existing) {
-      if (existing && existing.site_id === state.currentSiteId) {
-        revertOptimisticTrf_();
-        showToast_('Este equipo ya existe — abriéndolo…', 'success');
-        return openTransformer(existing.id).then(function () { return Promise.reject({ __handled: true }); });
-      }
-      if (existing) {
-        return resolveSiteLabel_(existing.site_id).then(function (label) {
-          revertOptimisticTrf_();
-          showToast_('Ese número de serie ya está registrado en ' + label + '. No se puede duplicar.', 'error');
-          return Promise.reject({ __handled: true });
-        });
-      }
-      return platePhotoPromise;
-    })
+  // Brief v5.2: UNA sola llamada. La verificación de número de serie duplicado ya no es una llamada aparte: la hace el servidor
+  // dentro de createTransformer (atómica) y responde 409 con el equipo existente.
+  platePhotoPromise
     .then(function (photo) {
-      if (photo) { payload.file_base64 = photo.base64; payload.file_mime_type = photo.mimeType; }
+      if (photo) { payload.file_base64 = photo.base64; payload.file_mime_type = photo.mimeType; if (photo.fecha) payload.plate_photo_fecha = photo.fecha; }
 
-      callApi('createTransformer', 'POST', payload)
-        .then(function () { return callApi('listTransformers', 'GET', { site_id: siteId }); })
-        .then(function (transformers) {
-          if (state.currentSiteId !== siteId) return; // el técnico ya cambió de sitio
-          state.transformers = transformers || [];
+      return callApi('createTransformer', 'POST', payload)
+        .then(function (data) {
+          // El equipo ya está en pantalla (fila optimista): se le pone su id real y se quita «Sincronizando…» sin esperar
+          // una recarga completa de la lista; esa recarga sigue después, en segundo plano.
+          var saved = state.transformers.filter(function (t) { return t.id === tempId; })[0];
+          if (saved && data && data.id) {
+            // La respuesta ya trae el equipo creado: sus datos reales reemplazan a los provisionales.
+            Object.assign(saved, data.transformer || {}, { id: data.id, _pending: false, _error: false });
+            delete saved._retryAction; delete saved._retryPayload; delete saved._errorMessage;
+          }
           saveDraft_('mya_cache_transformers_' + siteId, state.transformers);
-          renderDashboard();
+          if (state.currentSiteId === siteId) renderDashboard();
           showToast_('Equipo guardado correctamente', 'success');
+          callApi('listTransformers', 'GET', { site_id: siteId }, 0, { timeoutMs: DASHBOARD_TIMEOUT_MS_ })
+            .then(function (transformers) {
+              if (state.currentSiteId !== siteId) return; // el técnico ya cambió de sitio
+              state.transformers = transformers || [];
+              saveDraft_('mya_cache_transformers_' + siteId, state.transformers);
+              renderDashboard();
+            })
+            .catch(function () { /* la fila ya está en pantalla; la próxima carga la sincroniza */ });
         })
         .catch(function (err) {
           if (err.status === 402 || err.status === 403) {
             revertOptimisticTrf_();
+            return;
+          }
+          if (err.status === 409 && err.data && err.data.existing) {
+            // Serie ya registrada: se quita la fila provisional; si es de este mismo cliente/proyecto se abre el equipo existente.
+            revertOptimisticTrf_();
+            if (err.data.same_site) {
+              showToast_('Este equipo ya existe — abriéndolo…', 'success');
+              return openTransformer(err.data.existing.id);
+            }
+            showToast_(err.message, 'error');
             return;
           }
           var rec = state.transformers.filter(function (t) { return t.id === tempId; })[0];
@@ -1132,7 +1476,8 @@ function handleCreateTransformerSubmit(e) {
       saveDraft_('mya_cache_transformers_' + siteId, state.transformers);
       if (state.currentSiteId === siteId) renderDashboard();
       showToast_('No se pudo guardar el equipo "' + serial + '". Quedó pendiente de sincronizar.', 'error');
-    });
+    })
+    .then(finishCreate_, finishCreate_);
 }
 
 /** Reintenta el guardado en segundo plano de un Equipo marcado como pendiente/error
@@ -1199,9 +1544,10 @@ function openEditTransformerModal_() {
   document.getElementById('editTrfMaterialBt').value = t.bt_devanado_material || '';
   document.getElementById('editTrfYear').value = t.manufacture_year || '';
   document.getElementById('editTrfPlatePhoto').value = '';
+  clearPlatePreview_('editTrfPlatePhoto');
   document.getElementById('editTrfPlatePhotoNote').innerHTML = t.plate_photo_url
-    ? 'Ya tiene una foto — <a href="' + t.plate_photo_url + '" target="_blank" rel="noopener">verla</a>. Elegí un archivo para reemplazarla.'
-    : 'Este equipo todavía no tiene foto de la placa.';
+    ? 'Ya tiene una foto' + (t.plate_photo_fecha ? ' (registrada el ' + fmtDate_(t.plate_photo_fecha) + ', ' + (t.plate_photo_fecha_origen === 'exif' ? 'fecha EXIF' : 'fecha de carga') + ')' : '') + ' — <a href="' + t.plate_photo_url + '" target="_blank" rel="noopener">verla</a>. Elegí un archivo para reemplazarla; los informes ya emitidos conservan su foto.'
+    : 'Este equipo todavía no tiene foto del transformador.';
   document.getElementById('editTrfTapPositions').value = t.numero_posiciones_tap || '';
   document.getElementById('editTrfPosTapNominal').value = t.posicion_tap_nominal || '';
   document.getElementById('editTrfPosActualTap').value = t.posicion_actual_tap || '';
@@ -1221,6 +1567,8 @@ function closeEditTransformerModal_() {
 function handleEditTransformerSubmit(e) {
   e.preventDefault();
   var statusEl = document.getElementById('editTransformerStatus');
+  var plateBlockE = platePhotoSubmitBlock_('editTrfPlatePhoto');
+  if (plateBlockE) { setStatus_(statusEl, plateBlockE, false, true); return; }
   var hv = parseDecimal_(document.getElementById('editTrfHv').value);
   var lv = parseDecimal_(document.getElementById('editTrfLv').value);
   var power = parseDecimal_(document.getElementById('editTrfPower').value);
@@ -1321,10 +1669,10 @@ function handleEditTransformerSubmit(e) {
   saveDraft_('mya_cache_transformer_' + id, state.currentTransformer);
   closeEditTransformerModal_();
 
-  readFileAsBase64_(document.getElementById('editTrfPlatePhoto'))
+  readPlatePhoto_(document.getElementById('editTrfPlatePhoto'))
     .then(function (photo) {
       var apiPayload = payload;
-      if (photo) apiPayload = Object.assign({}, payload, { file_base64: photo.base64, file_mime_type: photo.mimeType });
+      if (photo) apiPayload = Object.assign({}, payload, { file_base64: photo.base64, file_mime_type: photo.mimeType, plate_photo_fecha: photo.fecha || undefined });
       return callApi('updateTransformer', 'POST', apiPayload);
     })
     .then(function () { return callApi('listTransformers', 'GET', { site_id: siteId }); })
@@ -1529,10 +1877,10 @@ function handleToggleUserActive_(usuario, nextActivo) {
   if (!confirm((nextActivo ? 'Activar' : 'Desactivar') + ' a "' + usuario + '"?')) return;
   callAuthApi('setUserActive', { token: state.token, appId: APP_ID, usuario: usuario, activo: nextActivo })
     .then(function (json) {
-      if (!json.ok) { alert(mapAuthError_(json.error)); return; }
+      if (!json.ok) { appAlert_(mapAuthError_(json.error)); return; }
       loadAdminUsersAndRender_();
     })
-    .catch(function (err) { alert('No se pudo cambiar el estado: ' + err.message); });
+    .catch(function (err) { appAlert_('No se pudo cambiar el estado: ' + err.message); });
 }
 
 /** Irreversible — a diferencia de desactivar, esto borra la fila del
@@ -1541,10 +1889,10 @@ function handleDeleteUserAccount_(usuario) {
   if (!confirm('¿Eliminar el usuario "' + usuario + '" para siempre? Esta acción no se puede deshacer.')) return;
   callAuthApi('deleteUser', { token: state.token, appId: APP_ID, usuario: usuario })
     .then(function (json) {
-      if (!json.ok) { alert(mapAuthError_(json.error)); return; }
+      if (!json.ok) { appAlert_(mapAuthError_(json.error)); return; }
       loadAdminUsersAndRender_();
     })
-    .catch(function (err) { alert('No se pudo eliminar el usuario: ' + err.message); });
+    .catch(function (err) { appAlert_('No se pudo eliminar el usuario: ' + err.message); });
 }
 
 function removeAdminNavAndPanel() {
@@ -1723,7 +2071,12 @@ function renderDashboard() {
 function handleDeleteTransformer_(id) {
   var t = state.transformers.filter(function (x) { return x.id === id; })[0];
   if (!t) return;
-  if (!confirm('¿Eliminar el equipo "' + t.serial_number + '" y todas sus pruebas registradas? Esta acción no se puede deshacer.')) return;
+  appConfirm_('¿Eliminar el equipo "' + t.serial_number + '" y todas sus pruebas registradas? Esta acción no se puede deshacer.', 'Eliminar').then(function (ok) {
+    if (ok) runDeleteTransformer_(id);
+  });
+}
+
+function runDeleteTransformer_(id) {
   callApi('deleteTransformer', 'POST', { id: id })
     .then(function () {
       clearDraft_('mya_cache_transformers_' + state.currentSiteId);
@@ -1731,7 +2084,7 @@ function handleDeleteTransformer_(id) {
     })
     .catch(function (err) {
       if (err.status === 402 || err.status === 403) return;
-      alert('No se pudo eliminar: ' + err.message);
+      appAlert_('No se pudo eliminar: ' + err.message);
     });
 }
 
@@ -1773,7 +2126,7 @@ function openTransformer(id) {
   }).catch(function (err) {
     if (err.status === 402 || err.status === 403) return;
     if (!cached) {
-      alert('No se pudo cargar el transformador: ' + err.message);
+      appAlert_('No se pudo cargar el transformador: ' + err.message);
       showView('dashboard');
     }
   });
@@ -1801,7 +2154,7 @@ function renderDetail() {
   if (t.is_special_design) badges.push('<span class="tag">Diseño especial</span>');
   badges.push('<span class="pill neutral">Grupo: ' + escapeHtml_(t.vector_group || 'N/A') + '</span>');
   if (t.electrical_report_url) {
-    badges.push('<a class="pill success" href="' + t.electrical_report_url + '" target="_blank" rel="noopener">Informe eléctrico combinado (PDF)</a>');
+    badges.push('<a class="pill success" href="' + t.electrical_report_url + '" target="_blank" rel="noopener">Informe eléctrico (PDF)</a>');
   }
 
   // Alcance de Pruebas Eléctricas ofertadas para este equipo (2026-09-12) —
@@ -1827,14 +2180,21 @@ function renderDetail() {
   });
 
   document.getElementById('detailBadges').innerHTML = badges.join('');
+  renderReportsPanel_(electricalCertified);
+  var certAllBtn = document.getElementById('certifyAllBtn');
+  if (certAllBtn) {
+    certAllBtn.hidden = state.role === 'Tecnico' || !state.currentTests.some(function (x) { return (x.estado_certificacion || 'Certificada') === 'Borrador'; });
+    certAllBtn.disabled = false; // renderDetail no re-crea este botón: si quedó deshabilitado por otra operación, se rehabilita aquí
+  }
 
   var certifyBtn = document.getElementById('certifyElectricalBtn');
+  certifyBtn.textContent = electricalOfertadasCount_() > 1 ? 'Generar PDF combinado (todas las pruebas)' : 'Generar informe (PDF)';
   // 2026-10-01, caso real en campo: el motivo de por qué este botón está
   // deshabilitado solo vivía en el `title` (tooltip al pasar el mouse) —
   // invisible en celular (sin hover) y fácil de no notar. Ahora también se
   // muestra como texto fijo debajo del botón mientras falte algo, para que
   // no quede la duda de "le doy certificar y no pasa nada".
-  var certifyHint = document.getElementById('certifyElectricalStatus');
+  var certifyHint = document.getElementById('reportsHint');
   var regenBtn = document.getElementById('regenerateElectricalBtn');
   if (state.role === 'Tecnico') {
     certifyBtn.hidden = true;
@@ -1856,12 +2216,12 @@ function renderDetail() {
         : (allElectricalDone ? 'Genera el informe eléctrico consolidado con las pruebas ofertadas' : 'Faltan pruebas ofertadas por certificar'));
     if (certifyHint) {
       if (requiredElectricalTypes.length === 0) {
-        setStatus_(certifyHint, 'Este equipo no tiene pruebas eléctricas marcadas como ofertadas — revisa "Editar equipo".', false, true);
+        setStatus_(certifyHint, 'Este equipo no tiene pruebas eléctricas marcadas como ofertadas — revisa «Editar equipo».', false, true);
       } else if (!allElectricalDone) {
         var missingLabels = missingTypes.map(function (k) { return electricalLabels_[k]; }).join(', ');
-        setStatus_(certifyHint, 'Falta certificar individualmente en "Historial de pruebas": ' + missingLabels + ' — ya fue enviada, solo falta que un Supervisor/Administrador la certifique ahí antes de poder certificar el combinado.', false, true);
+        setStatus_(certifyHint, (electricalOfertadasCount_() > 1 ? 'PDF combinado' : 'Informe') + ': aún faltan por certificar (en «Historial de pruebas»): ' + missingLabels + '. Cuando estén todas certificadas, este botón se activa.', false);
       } else if (knownVigente) {
-        setStatus_(certifyHint, 'Informe eléctrico vigente ' + electricalReportLabel_(knownVigente) + ' de estas pruebas. Para generar uno nuevo usa "Regenerar informe eléctrico" (pide un motivo).', true);
+        setStatus_(certifyHint, 'Ya existe un ' + (electricalOfertadasCount_() > 1 ? 'PDF combinado' : 'informe') + ' vigente (' + electricalReportLabel_(knownVigente) + ') de estas pruebas. Para generar uno nuevo usa «Regenerar informe eléctrico» (pide un motivo).', true);
       } else {
         certifyHint.hidden = true;
       }
@@ -1883,7 +2243,7 @@ function renderDetail() {
     ['Posición TAP nominal (fábrica)', t.posicion_tap_nominal || ('Central (' + (cfg.neutralPosition || '—') + ')')],
     ['Posición actual del conmutador', t.posicion_actual_tap || 'Igual al nominal'],
     ['Paso por TAP', cfg.stepPercentage != null ? (cfg.stepPercentage + ' %') : '—'],
-    ['Foto de placa', t.plate_photo_url ? ('<a href="' + t.plate_photo_url + '" target="_blank" rel="noopener">Ver foto</a>') : '—']
+    ['Foto del transformador', t.plate_photo_url ? ('<a href="' + t.plate_photo_url + '" target="_blank" rel="noopener">Ver foto</a>' + (t.plate_photo_fecha ? ' · ' + fmtDate_(t.plate_photo_fecha) : '')) : '—']
   ].map(function (pair) {
     return '<div class="cell"><div class="k">' + pair[0] + '</div><div class="v">' + pair[1] + '</div></div>';
   }).join('');
@@ -1899,6 +2259,12 @@ function renderDetail() {
     histBody.innerHTML = state.currentTests.slice().reverse().map(function (test) {
       var links = [];
       if (test.report_url) links.push('<a href="' + test.report_url + '" target="_blank" rel="noopener" onclick="event.stopPropagation()">Informe</a>');
+      else if (test.test_type === 'ACEITE_DIELECTRICO' && (test.estado_certificacion || 'Certificada') === 'Certificada' && state.role !== 'Tecnico') {
+        links.push('<button type="button" class="pill success pill-btn gen-report-btn" title="Generar el PDF de esta prueba" onclick="event.stopPropagation(); handleGenerateOilReport_(\'' + test.id + '\')">Generar PDF</button>');
+      }
+      (test.electrical_reports || []).forEach(function (rep) {
+        links.push('<a href="' + rep.url + '" target="_blank" rel="noopener" onclick="event.stopPropagation()">PDF ' + (rep.individual ? 'individual' : 'combinado') + (rep.consecutivo ? ' N.º ' + escapeHtml_(String(rep.consecutivo)) : '') + '</a>');
+      });
       if (test.attachment_url) links.push('<a href="' + test.attachment_url + '" target="_blank" rel="noopener" onclick="event.stopPropagation()">Evidencia</a>');
       var estadoCert = test.estado_certificacion || 'Certificada';
       var certCell = '<span class="pill ' + estadoCertificacionPillClass_(estadoCert) + '">' + escapeHtml_(estadoCert) + '</span>';
@@ -1914,7 +2280,7 @@ function renderDetail() {
         '<td>' + escapeHtml_(test.test_type) + '</td>' +
         '<td>' + escapeHtml_(test.instrument_used || '—') + '</td>' +
         '<td>' + escapeHtml_(formatTestedBy_(test)) + '</td>' +
-        '<td><span class="pill ' + verdictPillClass_(test.verdict) + '">' + escapeHtml_(test.verdict) + '</span></td>' +
+        '<td><span class="pill ' + verdictPillClass_(test.verdict) + '">' + escapeHtml_(test.test_type === 'ACEITE_DIELECTRICO' ? pcbVerdictDisplay_(test.verdict, test.calculated_results && test.calculated_results.sections && test.calculated_results.sections.pcb, true) : test.verdict) + '</span></td>' +
         '<td>' + certCell + '</td>' +
         '<td>' + (links.length ? links.join(' · ') : '—') + '</td>' +
         '</tr>';
@@ -2140,9 +2506,38 @@ function buildLineChartSvg_(years, lines) {
  *  `disabled` visual, que se aplica aparte y solo como apoyo. */
 var certifyInFlight_ = false;
 
+/** Brief v5.3 — generar un PDF tarda 45–70 s: mientras tanto el botón/estado muestra un aviso con contador de segundos, la
+ *  petición NO se reintenta sola (un reintento consumiría otro N.º de informe) y un fallo se explica con claridad. */
+var PDF_TIMEOUT_MS_ = 180000;
+var PDF_WAIT_MESSAGE_ = 'Generando el informe… puede tardar hasta 1–2 minutos. No cierre ni pulse otra vez';
+/** Pone «mensaje · N s» en el elemento de estado y/o el texto de un botón cada segundo; devuelve stop(). */
+function startPdfProgress_(statusEl, message, btn, btnLabel) {
+  var started = Date.now();
+  function tick() {
+    var secs = Math.round((Date.now() - started) / 1000);
+    if (statusEl) setStatus_(statusEl, message + ' · ' + secs + ' s', false);
+    if (btn) btn.textContent = btnLabel + ' ' + secs + ' s';
+  }
+  tick();
+  var timer = setInterval(tick, 1000);
+  return function stop() { clearInterval(timer); };
+}
+/** Mensaje claro cuando falla o se pasa del tiempo la generación de un PDF (sin reintento automático). */
+function pdfFailureMessage_(err, what) {
+  if (err && err.timedOut) {
+    return 'La generación del ' + what + ' tardó más de ' + Math.round(PDF_TIMEOUT_MS_ / 60000) + ' minutos y se dejó de esperar. NO se reintentó sola: antes de volver a pulsar, revisa en el historial / Documentos si el informe ya se creó (pulsar otra vez crearía otro N.º).';
+  }
+  if (err && err.status === 0) {
+    return 'No se pudo confirmar la generación del ' + what + ' (' + ((err && err.message) || 'sin conexión') + '). NO se reintentó sola: antes de volver a pulsar, revisa en el historial / Documentos si el informe ya se creó.';
+  }
+  return (err && err.message) || ('No se pudo generar el ' + what + '.');
+}
+
 function setCertifyButtonsDisabled_(disabled) {
-  var btns = document.querySelectorAll('#certifyElectricalBtn, #regenerateElectricalBtn, button[title="Certificar"], button[title="Rechazar"]');
+  var btns = document.querySelectorAll('#certifyElectricalBtn, #regenerateElectricalBtn, #certifyAllBtn, .gen-report-btn, button[title="Certificar"], button[title="Rechazar"]');
   for (var i = 0; i < btns.length; i++) btns[i].disabled = disabled;
+  // Al terminar, cada botón vuelve a SU estado correcto (p. ej. el PDF combinado sigue apagado si faltan pruebas), no a «habilitado» a ciegas.
+  if (!disabled && state.currentTransformer && state.currentTransformerId && document.getElementById('detailBadges')) renderDetail();
 }
 
 /** P1 (2026-10-12) — informe eléctrico vigente CONOCIDO por esta sesión. El
@@ -2155,11 +2550,22 @@ function setCertifyButtonsDisabled_(disabled) {
  *  "Regenerar" solo se ofrece con un vigente conocido; el backend valida igual. */
 var electricalVigente_ = null;
 
+/** Cuántas pruebas eléctricas están ofertadas en el equipo (lo no declarado cuenta como ofertado, igual que en renderDetail). */
+function electricalOfertadasCount_() {
+  var t = state.currentTransformer || {};
+  return [t.ttr_ofertado, t.resistencia_devanados_ofertado, t.aislamiento_ofertado].filter(function (v) { return v !== false; }).length;
+}
+/** «PDF combinado» solo si hay más de una prueba ofertada; con una sola es «informe» (brief v8.0). */
+function electricalReportWord_() { return electricalOfertadasCount_() > 1 ? 'PDF combinado' : 'informe'; }
+
+/** Firma = pruebas Certificadas + ALCANCE (qué pruebas están ofertadas): si cambia el alcance con «Editar equipo», un informe recordado de otro alcance deja de contar como vigente. */
 function electricalCertifiedSignature_() {
-  return state.currentTests.filter(function (t) {
-    return (t.test_type === 'TTR' || t.test_type === 'RESISTENCIA_DEVANADOS' || t.test_type === 'AISLAMIENTO') &&
-      (t.estado_certificacion || 'Certificada') === 'Certificada';
-  }).map(function (t) { return t.id; }).sort().join(',');
+  var t = state.currentTransformer || {};
+  var scope = [t.ttr_ofertado, t.resistencia_devanados_ofertado, t.aislamiento_ofertado].map(function (v) { return v !== false ? '1' : '0'; }).join('');
+  return state.currentTests.filter(function (t2) {
+    return (t2.test_type === 'TTR' || t2.test_type === 'RESISTENCIA_DEVANADOS' || t2.test_type === 'AISLAMIENTO') &&
+      (t2.estado_certificacion || 'Certificada') === 'Certificada';
+  }).map(function (t2) { return t2.id; }).sort().join(',') + '|' + scope;
 }
 
 function knownElectricalVigente_() {
@@ -2218,23 +2624,153 @@ function showCertifiedRefreshFailed_(statusEl, certifiedLabel) {
   showToast_(certifiedLabel + ', pero no se pudo actualizar la pantalla', 'warning', 6000);
 }
 
-function handleCertifyTest_(testId) {
+/** Panel «Generar informes»: PDF individual por tipo de prueba eléctrica (el combinado es el botón de arriba). */
+function renderReportsPanel_(electricalCertified) {
+  var panel = document.getElementById('reportsPanel');
+  if (!panel) return;
+  if (state.role === 'Tecnico') { panel.hidden = true; return; }
+  panel.hidden = false;
+  var labels = { TTR: 'TTR', RESISTENCIA_DEVANADOS: 'Devanados', AISLAMIENTO: 'Aislamiento' };
+  var html = '<div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px;">';
+  ['TTR', 'RESISTENCIA_DEVANADOS', 'AISLAMIENTO'].forEach(function (type) {
+    var ok = !!electricalCertified[type];
+    html += '<button type="button" class="btn gen-report-btn"' + (ok ? '' : ' disabled title="Primero certifica una prueba de este tipo"') +
+      ' onclick="handleGenerateIndividualElectrical_(\'' + type + '\')">PDF solo ' + labels[type] + '</button>';
+  });
+  html += '</div><p class="field-note" style="margin:0;">El PDF de aceite se genera desde la fila de la prueba en el Historial («Generar PDF»).</p>';
+  document.getElementById('reportsPanelBody').innerHTML = html;
+}
+
+/** Refresca historial y equipo después de generar un PDF. */
+function refreshAfterReport_(trfId) {
+  return Promise.all([
+    callApi('listTests', 'GET', { transformer_id: trfId }),
+    callApi('getTransformer', 'GET', { id: trfId })
+  ]).then(function (res) {
+    if (state.currentTransformerId !== trfId) return;
+    state.currentTests = res[0] || [];
+    saveDraft_('mya_cache_tests_' + trfId, state.currentTests);
+    state.currentTransformer = res[1];
+    saveDraft_('mya_cache_transformer_' + trfId, state.currentTransformer);
+    renderDetail();
+  });
+}
+
+/** PDF individual de un tipo de prueba eléctrica (última prueba certificada de ese tipo). */
+function handleGenerateIndividualElectrical_(type) {
   if (certifyInFlight_) return;
   certifyInFlight_ = true;
-  if (!confirm('¿Certificar esta prueba? Se generará el informe/PDF correspondiente.')) {
-    certifyInFlight_ = false;
-    return;
-  }
+  var labels = { TTR: 'TTR', RESISTENCIA_DEVANADOS: 'Devanados', AISLAMIENTO: 'Aislamiento' };
+  appConfirm_('¿Generar un PDF solo con la última prueba certificada de ' + labels[type] + '?', 'Generar PDF').then(function (ok) {
+    if (!ok) { certifyInFlight_ = false; return; }
+    var trfId = state.currentTransformerId;
+    var status = document.getElementById('certifyElectricalStatus');
+    setCertifyButtonsDisabled_(true);
+    var stopProgress = startPdfProgress_(status, PDF_WAIT_MESSAGE_);
+    certifyElectricalConfirmingPhoto_({ transformer_id: trfId, types: [type] })
+      .then(function (data) {
+        stopProgress();
+        setStatus_(status, (data && data.already_exists ? 'Ya existía un PDF de ' : 'PDF generado: ') + labels[type] + (data && data.consecutivo ? ' — N° ' + data.consecutivo : '') + '.', true);
+        showToast_(data && data.already_exists ? 'Ya existía ese PDF — no se generó otro' : 'PDF generado', data && data.already_exists ? 'warning' : 'success');
+        if (data && data.report_url) window.open(data.report_url, '_blank');
+        return refreshAfterReport_(trfId);
+      })
+      .catch(function (err) {
+        stopProgress();
+        if (err && (err.status === 402 || err.status === 403)) { setStatus_(status, '', false); return; }
+        setStatus_(status, 'No se pudo generar el PDF de ' + labels[type] + ': ' + pdfFailureMessage_(err, 'informe'), false, true);
+        showToast_('No se pudo generar el PDF', 'error');
+      })
+      .then(function () { certifyInFlight_ = false; setCertifyButtonsDisabled_(false); });
+  });
+}
+
+/** PDF de una prueba de aceite certificada. */
+function handleGenerateOilReport_(testId) {
+  if (certifyInFlight_) return;
+  certifyInFlight_ = true;
+  appConfirm_('¿Generar el PDF de esta prueba de aceite?', 'Generar PDF').then(function (ok) {
+    if (!ok) { certifyInFlight_ = false; return; }
+    var trfId = state.currentTransformerId;
+    var status = document.getElementById('certifyElectricalStatus');
+    setCertifyButtonsDisabled_(true);
+    var stopProgress = startPdfProgress_(status, PDF_WAIT_MESSAGE_);
+    callApi('generateOilReport', 'POST', { id: testId }, 0, { timeoutMs: PDF_TIMEOUT_MS_, noRetry: true })
+      .then(function (data) {
+        stopProgress();
+        setStatus_(status, (data && data.already_exists ? 'Esa prueba ya tenía su PDF.' : 'PDF de aceite generado' + (data && data.consecutivo ? ' — N° ' + data.consecutivo : '') + '.'), true);
+        showToast_('PDF de aceite listo', 'success');
+        if (data && data.report_url) window.open(data.report_url, '_blank');
+        return refreshAfterReport_(trfId);
+      })
+      .catch(function (err) {
+        stopProgress();
+        if (err && (err.status === 402 || err.status === 403)) { setStatus_(status, '', false); return; }
+        setStatus_(status, 'No se pudo generar el PDF de aceite: ' + pdfFailureMessage_(err, 'informe'), false, true);
+        showToast_('No se pudo generar el PDF', 'error');
+      })
+      .then(function () { certifyInFlight_ = false; setCertifyButtonsDisabled_(false); });
+  });
+}
+
+/** Certifica TODAS las pruebas en Borrador una tras otra (sin PDF). Si una falla se sigue con las demás y se avisa cuál. */
+function handleCertifyAllDrafts_() {
+  if (certifyInFlight_) return;
+  var drafts = (state.currentTests || []).filter(function (x) { return (x.estado_certificacion || 'Certificada') === 'Borrador'; });
+  if (!drafts.length) { showToast_('No hay pruebas en Borrador', 'warning'); return; }
+  certifyInFlight_ = true;
+  appConfirm_('Se certificarán ' + drafts.length + ' pruebas en Borrador (rápido, sin generar PDF). Después eliges qué PDF generar.\n\nSi alguna falla se sigue con las demás y se te avisa cuál.', 'Certificar todas').then(function (ok) {
+    if (!ok) { certifyInFlight_ = false; return; }
+    var trfId = state.currentTransformerId;
+    var status = document.getElementById('certifyElectricalStatus');
+    setCertifyButtonsDisabled_(true);
+    var done = 0, failed = [], aborted = false;
+    var labelsByType = { TTR: 'TTR', RESISTENCIA_DEVANADOS: 'Devanados', AISLAMIENTO: 'Aislamiento', ACEITE_DIELECTRICO: 'Aceite' };
+    drafts.reduce(function (chain, test, i) {
+      return chain.then(function () {
+        if (aborted) return;
+        setStatus_(status, 'Certificando ' + (i + 1) + ' de ' + drafts.length + '… No cierre ni pulse otra vez', false);
+        return callApi('certifyTest', 'POST', { id: test.id }, 0, { timeoutMs: 60000, noRetry: true })
+          .then(function () { done++; })
+          .catch(function (err) {
+            if (err && (err.status === 402 || err.status === 403)) { aborted = true; return; }
+            failed.push((labelsByType[test.test_type] || test.test_type) + ' (' + fmtDate_(test.created_at) + '): ' + ((err && err.message) || 'error'));
+          });
+      });
+    }, Promise.resolve())
+      .then(function () {
+        if (aborted) { setStatus_(status, '', false); return; }
+        var msg = 'Certificadas ' + done + ' de ' + drafts.length + ' pruebas.' + (failed.length ? ' No se pudieron certificar: ' + failed.join(' · ') : '');
+        setStatus_(status, msg, failed.length === 0, failed.length > 0);
+        showToast_(failed.length ? 'Algunas pruebas no se certificaron' : 'Todas las pruebas certificadas', failed.length ? 'warning' : 'success');
+        return refreshAfterReport_(trfId);
+      })
+      .catch(function () { /* el estado ya quedó en pantalla; el refresco falló */ })
+      .then(function () { certifyInFlight_ = false; setCertifyButtonsDisabled_(false); });
+  });
+}
+
+function handleCertifyTest_(testId) {
+  if (certifyInFlight_) return;
+  certifyInFlight_ = true; // se toma ANTES de la confirmación: un 2º clic rápido ya lo encuentra puesto
+  appConfirm_('¿Certificar esta prueba? Queda revisada y lista. No genera PDF: el PDF lo eliges después en «Generar informes».', 'Certificar').then(function (ok) {
+    if (!ok) { certifyInFlight_ = false; return; }
+    runCertifyTest_(testId);
+  });
+}
+
+function runCertifyTest_(testId) {
   var status = document.getElementById('certifyElectricalStatus');
   setCertifyButtonsDisabled_(true);
-  setStatus_(status, 'Certificando prueba… se está generando el informe, puede tardar unos segundos.', false);
+  var stopProgress = startPdfProgress_(status, 'Certificando la prueba…');
 
   // `certified` se pone en true apenas el backend confirma la certificación:
   // un fallo POSTERIOR (refresco de la vista) no es un fallo de certificación.
   var certified = false;
   Promise.resolve()
-    .then(function () { return callApi('certifyTest', 'POST', { id: testId }); })
+    .then(function () { return callApi('certifyTest', 'POST', { id: testId }, 0, { timeoutMs: 60000, noRetry: true }); })
     .then(function () {
+      stopProgress();
       certified = true;
       return callApi('listTests', 'GET', { transformer_id: state.currentTransformerId });
     })
@@ -2242,6 +2778,7 @@ function handleCertifyTest_(testId) {
       state.currentTests = tests || [];
       saveDraft_('mya_cache_tests_' + state.currentTransformerId, state.currentTests);
       renderDetail();
+      setStatus_(status, '', false); // el aviso «Certificando…» no debe quedar pegado
       showToast_('Prueba certificada', 'success');
     })
     .catch(function (err) {
@@ -2251,10 +2788,10 @@ function handleCertifyTest_(testId) {
         showCertifiedRefreshFailed_(status, 'Prueba certificada');
         return;
       }
+      stopProgress();
       setCertifyButtonsDisabled_(false);
       if (err && (err.status === 402 || err.status === 403)) { setStatus_(status, '', false); return; }
-      var msg = (err && err.message) || 'No se pudo certificar la prueba.';
-      setStatus_(status, 'No se pudo certificar la prueba: ' + msg, false, true);
+      setStatus_(status, 'No se pudo certificar la prueba: ' + ((err && err.message) || 'error desconocido'), false, true);
       showToast_('No se pudo certificar la prueba', 'error');
     })
     .then(function () { certifyInFlight_ = false; });
@@ -2269,13 +2806,16 @@ function handleCertifyTest_(testId) {
 function handleCertifyElectricalReport_() {
   if (certifyInFlight_) return;
   certifyInFlight_ = true;
-  if (!confirm('¿Certificar Pruebas Eléctricas de este equipo? Se generará un único informe consolidado con las pruebas ofertadas.')) {
-    certifyInFlight_ = false;
-    return;
-  }
+  appConfirm_(electricalOfertadasCount_() > 1 ? '¿Generar el PDF combinado de las pruebas eléctricas ofertadas? Todas deben estar certificadas.' : '¿Generar el informe PDF de la prueba eléctrica ofertada?', 'Generar PDF').then(function (ok) {
+    if (!ok) { certifyInFlight_ = false; return; }
+    runCertifyElectricalReport_();
+  });
+}
+
+function runCertifyElectricalReport_() {
   var status = document.getElementById('certifyElectricalStatus');
   setCertifyButtonsDisabled_(true);
-  setStatus_(status, 'Certificando… generando el informe consolidado, puede tardar unos segundos.', false);
+  var stopProgress = startPdfProgress_(status, PDF_WAIT_MESSAGE_);
 
   // Ver nota en handleCertifyTest_: separa fallo real de certificación de un
   // fallo posterior al refrescar el equipo (`getTransformer`).
@@ -2287,8 +2827,9 @@ function handleCertifyElectricalReport_() {
   var certifiedTrfId = state.currentTransformerId;
   var certifiedSig = electricalCertifiedSignature_();
   Promise.resolve()
-    .then(function () { return callApi('certifyElectricalReport', 'POST', { transformer_id: state.currentTransformerId }); })
+    .then(function () { return certifyElectricalConfirmingPhoto_({ transformer_id: state.currentTransformerId }); })
     .then(function (data) {
+      stopProgress();
       certified = true;
       alreadyExists = !!(data && data.already_exists);
       if (data && data.report_id) rememberElectricalVigente_(data, certifiedTrfId, certifiedSig);
@@ -2302,20 +2843,21 @@ function handleCertifyElectricalReport_() {
         setStatus_(status, 'Ya existe un informe vigente (' + electricalReportLabel_(knownElectricalVigente_()) + ') de estas pruebas — no se generó otro. Para uno nuevo usa "Regenerar informe eléctrico".', true);
         showToast_('Ya existe un informe vigente — no se generó otro', 'warning');
       } else {
-        setStatus_(status, 'Pruebas Eléctricas certificadas — informe generado.', true);
+        setStatus_(status, (electricalOfertadasCount_() > 1 ? 'PDF combinado generado.' : 'Informe generado.'), true);
         showToast_('Informe eléctrico consolidado generado', 'success');
       }
       refreshElectricalReportStatus_();
     })
     .catch(function (err) {
       if (certified) {
-        showCertifiedRefreshFailed_(status, alreadyExists ? 'Ya existe un informe vigente de estas pruebas (no se generó otro)' : 'Pruebas Eléctricas certificadas — informe generado');
+        showCertifiedRefreshFailed_(status, alreadyExists ? 'Ya existe un informe vigente de estas pruebas (no se generó otro)' : (electricalOfertadasCount_() > 1 ? 'PDF combinado generado' : 'Informe generado'));
         return;
       }
+      stopProgress();
       setCertifyButtonsDisabled_(false);
       if (err && (err.status === 402 || err.status === 403)) { setStatus_(status, '', false); return; }
-      setStatus_(status, 'No se pudo certificar Pruebas Eléctricas: ' + ((err && err.message) || 'error desconocido'), false, true);
-      showToast_('No se pudo certificar Pruebas Eléctricas', 'error');
+      setStatus_(status, 'No se pudo generar el ' + (electricalOfertadasCount_() > 1 ? 'PDF combinado' : 'informe') + ': ' + pdfFailureMessage_(err, 'informe eléctrico'), false, true);
+      showToast_('No se pudo generar el informe', 'error');
     })
     .then(function () { certifyInFlight_ = false; });
 }
@@ -2377,12 +2919,13 @@ function handleRegenerateReportSubmit_(e) {
   var sig = electricalCertifiedSignature_();
   submitBtn.disabled = true;
   setCertifyButtonsDisabled_(true);
-  setStatus_(modalStatus, 'Regenerando… se está generando el informe, puede tardar unos segundos.', false);
+  var stopProgress = startPdfProgress_(modalStatus, PDF_WAIT_MESSAGE_);
 
   var regenerated = false;
   var regenData = null;
-  callApi('certifyElectricalReport', 'POST', { transformer_id: trfId, regenerate: true, reason: reason, regen_reason: reason })
+  callApi('certifyElectricalReport', 'POST', { transformer_id: trfId, regenerate: true, reason: reason, regen_reason: reason }, 0, { timeoutMs: PDF_TIMEOUT_MS_, noRetry: true })
     .then(function (data) {
+      stopProgress();
       regenerated = true;
       regenData = data || {};
       if (regenData.report_id) rememberElectricalVigente_(regenData, trfId, sig);
@@ -2401,6 +2944,7 @@ function handleRegenerateReportSubmit_(e) {
       refreshElectricalReportStatus_();
     })
     .catch(function (err) {
+      stopProgress();
       if (regenerated) {
         // El informe nuevo ya existe; falló solo el refresco de la pantalla.
         closeRegenerateReportModal_(true);
@@ -2429,7 +2973,7 @@ function handleRegenerateReportSubmit_(e) {
       // Error real del backend: se muestra tal cual y el modal sigue abierto
       // para reintentar (el motivo escrito se conserva).
       renderDetail();
-      setStatus_(modalStatus, 'No se pudo regenerar el informe: ' + msg, false, true);
+      setStatus_(modalStatus, 'No se pudo regenerar el informe: ' + pdfFailureMessage_(err, 'informe'), false, true);
       showToast_('No se pudo regenerar el informe', 'error');
     })
     .then(function () { certifyInFlight_ = false; });
@@ -2442,21 +2986,37 @@ function handleRegenerateReportSubmit_(e) {
  *  Resistencia de Devanados en el TAP nominal, que no existían en pantalla
  *  todavía). Por eso no hay chequeo de rol acá ni en el backend — cualquier
  *  usuario que puede ver el detalle del equipo puede generarlo. */
+var historyInFlight_ = false;
 function handleGenerateYearlyHistoryReport_() {
-  if (!confirm('¿Generar el informe de historial de pruebas de este equipo? Incluye todas las pruebas certificadas a través de los años.')) return;
-  var btn = document.getElementById('generateHistoryReportBtn');
-  if (btn) { btn.disabled = true; btn.textContent = 'Generando…'; }
+  if (historyInFlight_) return; // una segunda pulsación no genera otro informe
+  historyInFlight_ = true;
+  appConfirm_('¿Generar el informe de historial de pruebas de este equipo? Incluye todas las pruebas certificadas a través de los años.', 'Generar').then(function (ok) {
+    if (!ok) { historyInFlight_ = false; return; }
+    runGenerateYearlyHistoryReport_();
+  });
+}
 
-  callApi('generateYearlyHistoryReport', 'POST', { transformer_id: state.currentTransformerId })
+function runGenerateYearlyHistoryReport_() {
+  var btn = document.getElementById('generateHistoryReportBtn');
+  var status = document.getElementById('certifyElectricalStatus');
+  if (btn) btn.disabled = true;
+  var stopProgress = startPdfProgress_(status, PDF_WAIT_MESSAGE_, btn, 'Generando…');
+
+  callApi('generateYearlyHistoryReport', 'POST', { transformer_id: state.currentTransformerId }, 0, { timeoutMs: PDF_TIMEOUT_MS_, noRetry: true })
     .then(function (data) {
+      setStatus_(status, 'Informe de historial generado.', true);
       if (data && data.report_url) window.open(data.report_url, '_blank');
       showToast_('Informe de historial generado', 'success');
     })
     .catch(function (err) {
-      if (err && (err.status === 402 || err.status === 403)) return;
-      alert((err && err.message) || 'No se pudo generar el informe de historial.');
+      if (err && (err.status === 402 || err.status === 403)) { setStatus_(status, '', false); return; }
+      var msg = pdfFailureMessage_(err, 'informe de historial');
+      setStatus_(status, msg, false, true);
+      showToast_('No se pudo generar el informe de historial', 'error');
     })
     .finally(function () {
+      stopProgress();
+      historyInFlight_ = false;
       if (btn) { btn.disabled = false; btn.textContent = 'Generar informe de historial'; }
     });
 }
@@ -2464,7 +3024,12 @@ function handleGenerateYearlyHistoryReport_() {
 /** Rechazo terminal: el registro permanece (nunca se borra), pero nunca
  *  genera PDF ni entra al informe combinado. */
 function handleRejectTest_(testId) {
-  if (!confirm('¿Rechazar esta prueba? Quedará registrada como rechazada de forma permanente.')) return;
+  appConfirm_('¿Rechazar esta prueba? Quedará registrada como rechazada de forma permanente.', 'Rechazar').then(function (ok) {
+    if (ok) runRejectTest_(testId);
+  });
+}
+
+function runRejectTest_(testId) {
   callApi('rejectTest', 'POST', { id: testId })
     .then(function () {
       return callApi('listTests', 'GET', { transformer_id: state.currentTransformerId });
@@ -2474,7 +3039,7 @@ function handleRejectTest_(testId) {
       saveDraft_('mya_cache_tests_' + state.currentTransformerId, state.currentTests);
       renderDetail();
     })
-    .catch(function (err) { alert(err.message || 'No se pudo rechazar la prueba.'); });
+    .catch(function (err) { appAlert_(err.message || 'No se pudo rechazar la prueba.'); });
 }
 
 /** Un Borrador no se descarta y se vuelve a digitar desde cero: se reabre el
@@ -2495,6 +3060,7 @@ function handleEditTestDraft_(testId) {
 
   if (test.test_type === 'TTR') {
     state.ttr.readings = JSON.parse(JSON.stringify(raw.measurements || {}));
+    pruneEmptyTtrTaps_(); // TAP en 0 heredados de versiones anteriores no son datos
     var ttrPositions = tapPositions();
     state.ttr.currentTap = ttrPositions.length ? ttrPositions[0] : null;
     showView('ttr-form');
@@ -2508,6 +3074,9 @@ function handleEditTestDraft_(testId) {
     var wrTaps = Object.keys(state.wr.readings).map(Number).sort(function (a, b) { return a - b; });
     state.wr.currentTap = wrTaps.length ? wrTaps[0] : null;
     state.wr.secondary = raw.secondary ? { windingTemperatureC: raw.secondary.windingTemperatureC, phases: raw.secondary.phases } : defaultWrSecondary_();
+    state.wr.primario_realizado = (raw.measurements || []).length > 0; // lo que el borrador realmente traía (no el estado de una sesión anterior)
+    state.wr.secundario_realizado = !!raw.secondary;
+    pruneEmptyWrTaps_();
     // Editando un borrador ya enviado: nunca restringir a un solo TAP aunque
     // tenga solo uno — el técnico podría querer agregar más al corregirlo.
     state.wr.scope = 'all';
@@ -2542,6 +3111,12 @@ function handleEditTestDraft_(testId) {
       densidad_relativa: raw.densidad_relativa != null ? raw.densidad_relativa : null,
       color_astm: raw.color_astm || '',
       examen_visual: raw.examen_visual || '',
+      rigidez_metodo: raw.rigidez_metodo || '',
+      pcb_metodo: raw.pcb_metodo || '',
+      pcb_incert_valor: raw.pcb_incertidumbre_valor != null ? raw.pcb_incertidumbre_valor : null,
+      pcb_incert_unidad: raw.pcb_incertidumbre_unidad || '',
+      pcb_menor_que: raw.pcb_menor_que === true,
+      pcb_limite: raw.pcb_limite_cuantificacion != null ? raw.pcb_limite_cuantificacion : null,
       dga: {}, pcb: {}
     };
     OIL_DGA_GASES.forEach(function (g) { state.oil.dga[g.key] = raw[g.key] != null ? raw[g.key] : null; });
@@ -2573,8 +3148,40 @@ function handleEditTestDraft_(testId) {
       var el = document.getElementById('oilPcb_' + key);
       if (el) el.value = state.oil.pcb[key] != null ? state.oil.pcb[key] : '';
     });
+    applyOilMethodFieldsToForm_();
     refreshOil();
   }
+}
+
+/** Termina la edición de un borrador (o de la prueba recién enviada) y deja el formulario EN BLANCO para la próxima prueba: borra el borrador local, vuelve a leer el
+ *  estado inicial y oculta el mensaje de la prueba anterior. Sin esto, al reabrir el formulario se veían los datos de la prueba anterior y se podían reenviar duplicados (brief v8.0, B3). */
+var FORM_RESET_BY_TYPE_ = {
+  TTR: { key: 'mya_draft_ttr_', reset: 'resetTtrStateFromTransformer', status: 'ttrSubmitStatus' },
+  RESISTENCIA_DEVANADOS: { key: 'mya_draft_wr_', reset: 'resetWindingStateFromTransformer', status: 'wrSubmitStatus' },
+  ACEITE_DIELECTRICO: { key: 'mya_draft_oil_', reset: 'resetOilStateFromTransformer', status: 'oilSubmitStatus' },
+  AISLAMIENTO: { key: 'mya_draft_insulation_', reset: 'resetInsulationStateFromTransformer', status: 'insulationSubmitStatus' }
+};
+function finishEditingForm_(type) {
+  state.editingDraftTestId = null;
+  state.editingTestType = null;
+  var cfg = FORM_RESET_BY_TYPE_[type];
+  if (!cfg || !state.currentTransformerId || !state.currentTransformer) return;
+  try {
+    clearDraft_(cfg.key + state.currentTransformerId);
+    window[cfg.reset]();
+    setStatus_(document.getElementById(cfg.status), '', false);
+  } catch (e) { /* si algo falla al limpiar, no se bloquea la navegación */ }
+}
+
+/** Tras ENVIAR (crear) una prueba el formulario sigue abierto con las lecturas puestas: si se vuelve a pulsar «Enviar» NO debe crearse
+ *  otra prueba con lo mismo más un TAP nuevo (antes quedaban varias pruebas del mismo equipo). El formulario pasa a editar ese borrador:
+ *  el siguiente envío lo ACTUALIZA (updateTestDraft). */
+function adoptCreatedDraft_(type, data, renderContext, statusEl) {
+  if (!data || !data.id) return;
+  state.editingDraftTestId = data.id;
+  state.editingTestType = type;
+  renderContext();
+  if (statusEl) statusEl.textContent += ' · Si agregas más datos y vuelves a enviar, se actualiza este mismo borrador (no se crea otra prueba).';
 }
 
 /** Sale del modo edición sin guardar — el borrador queda tal como estaba en
@@ -2694,6 +3301,16 @@ function renderWindingTestDetail_(test) {
 function renderInsulationTestDetail_(test) {
   var raw = test.raw_readings || {};
   var calc = test.calculated_results || {};
+  // Método «Simple» (una lectura al minuto): no hay R30 s / R10 min ni DAR / IP — antes esto rompía la ventana de detalle.
+  if (calc.metodo === 'simple') {
+    var simpleRows = Object.keys(calc.measurements || {}).map(function (key) {
+      var sm = calc.measurements[key] || {};
+      return '<tr><td>' + escapeHtml_(key) + '</td><td class="mono">' + numOrDash_(sm.resistenciaValor) + ' ' + escapeHtml_(sm.resistenciaUnidad || '') + '</td></tr>';
+    }).join('');
+    return '<div class="field-note">Medición puntual (lectura al minuto) · Temperatura de devanado: ' + (raw.windingTemperatureC != null ? raw.windingTemperatureC + '°C' : '—') + '</div>' +
+      '<div style="overflow-x:auto;"><table><thead><tr><th>Combinación</th><th>Resistencia</th></tr></thead><tbody>' + simpleRows + '</tbody></table></div>' +
+      '<div class="' + verdictBannerClass_(calc.overallVerdict) + '">Veredicto: ' + escapeHtml_(calc.overallVerdict) + '</div>';
+  }
   var rows = Object.keys(calc.measurements || {}).map(function (key) {
     var m = calc.measurements[key];
     var r = (raw.measurements && raw.measurements[key]) || {};
@@ -2720,6 +3337,7 @@ function renderOilTestDetail_(test) {
       '<div style="overflow-x:auto;"><table><tbody>' +
       '<tr><td>Agua (ppm)</td><td class="mono">' + numOrDash_(raw.agua_ppm) + '</td></tr>' +
       '<tr><td>Rigidez dieléctrica (kV)</td><td class="mono">' + numOrDash_(raw.rigidez_dielectrica_kv) + '</td></tr>' +
+      '<tr><td>Rigidez · método y separación</td><td>' + escapeHtml_({ D877: 'ASTM D877', D1816_1MM: 'ASTM D1816 · 1 mm', D1816_2MM: 'ASTM D1816 · 2 mm' }[raw.rigidez_metodo] || 'NO REGISTRADO') + '</td></tr>' +
       '<tr><td>Tensión interfacial (dinas/cm)</td><td class="mono">' + numOrDash_(raw.tension_interfacial_dinas_cm) + '</td></tr>' +
       '<tr><td>Número ácido (mg KOH/g)</td><td class="mono">' + numOrDash_(raw.numero_acido_mg_koh_g) + '</td></tr>' +
       '<tr><td>Densidad relativa</td><td class="mono">' + numOrDash_(raw.densidad_relativa) + '</td></tr>' +
@@ -2738,9 +3356,11 @@ function renderOilTestDetail_(test) {
     html += '<div class="field-note" style="font-weight:600;">Cromatografía de PCB</div>' +
       '<div style="overflow-x:auto;"><table><tbody>' +
       OIL_PCB_AROCLORES.map(function (k) { return '<tr><td>' + k.replace('aroclor_', 'Aroclor ') + '</td><td class="mono">' + numOrDash_(raw[k]) + ' ppm</td></tr>'; }).join('') +
-      '<tr><td>Total PCB</td><td class="mono">' + sections.pcb.totalPcbPpm.toFixed(2) + ' ppm</td></tr>' +
+      '<tr><td>Total PCB</td><td class="mono">' + (sections.pcb.menorQue ? 'Inferior al límite de cuantificación (&lt; ' + escapeHtml_(String(sections.pcb.limiteCuantificacion)) + ' mg/kg)' : sections.pcb.totalPcbPpm.toFixed(2) + ' ppm') + '</td></tr>' +
+      '<tr><td>Método</td><td>' + escapeHtml_(sections.pcb.metodo || 'NO REGISTRADO') + '</td></tr>' +
+      (typeof sections.pcb.incertidumbreValor === 'number' && sections.pcb.incertidumbreUnidad ? '<tr><td>Incertidumbre</td><td class="mono">' + escapeHtml_('± ' + sections.pcb.incertidumbreValor + ' ' + sections.pcb.incertidumbreUnidad) + '</td></tr>' : '') +
       '</tbody></table></div>' +
-      '<div class="' + verdictBannerClass_(sections.pcb.verdict) + '">PCB: ' + escapeHtml_(sections.pcb.verdict) + '</div>';
+      '<div class="' + verdictBannerClass_(sections.pcb.verdict) + '">PCB: ' + escapeHtml_(pcbVerdictDisplay_(sections.pcb.verdict, sections.pcb)) + '</div>';
   }
   if (!sections.fisicoquimico && !sections.dga && !sections.pcb) {
     html += '<div class="empty-note">Sin secciones activas registradas.</div>';
@@ -2836,24 +3456,61 @@ function resetTtrStateFromTransformer() {
   var draft = loadDraft_('mya_draft_ttr_' + state.currentTransformerId);
   if (draft) {
     state.ttr.readings = draft;
-    var draftTaps = Object.keys(draft).map(Number).sort(function (a, b) { return a - b; });
+    pruneEmptyTtrTaps_();
+    var draftTaps = Object.keys(state.ttr.readings).map(Number).sort(function (a, b) { return a - b; });
     state.ttr.currentTap = draftTaps.length ? draftTaps[0] : suggestedStartingTap_();
     return;
   }
   state.ttr.currentTap = suggestedStartingTap_();
   state.ttr.readings = {};
-  if (state.ttr.currentTap !== null) seedTtrTapReadings_(state.ttr.currentTap);
 }
 
-function seedTtrTapReadings_(tap) {
+/** Lecturas en blanco de un TAP (NO se guardan en el estado hasta que el técnico escribe algo: tocar un TAP no crea datos). */
+function blankTtrTap_() {
   var readings = {};
   getPhaseKeys().forEach(function (k) { readings[k] = { measuredRatio: 0, excitationCurrentMa: 0, phaseDeviationDeg: 0, repetida: false, nota: '', valorAnterior: null }; });
-  state.ttr.readings[tap] = readings;
+  return readings;
+}
+
+/** El TAP en edición: crea su entrada la primera vez que el técnico escribe o marca algo. */
+function ensureTtrTap_(tap) {
+  if (!state.ttr.readings[tap]) state.ttr.readings[tap] = blankTtrTap_();
+  return state.ttr.readings[tap];
+}
+
+/** TAP sin ningún dato real: todo en 0, sin «repetí» ni nota. */
+function ttrTapIsEmpty_(rd) {
+  return getPhaseKeys().every(function (k) {
+    var r = rd && rd[k];
+    return !r || (!r.measuredRatio && !r.excitationCurrentMa && !r.phaseDeviationDeg && !r.repetida && !r.nota);
+  });
+}
+
+/** TAP COMPLETO = relación medida > 0 en TODAS las fases (U, V y W; una sola en monofásico). La corriente de excitación y la
+ *  desviación de fase son datos auxiliares opcionales y no cuentan. Solo un TAP completo se pone verde y se envía. */
+function ttrTapIsComplete_(rd) {
+  return !!rd && getPhaseKeys().every(function (k) {
+    var r = rd[k];
+    return r && typeof r.measuredRatio === 'number' && isFinite(r.measuredRatio) && r.measuredRatio > 0;
+  });
+}
+
+/** Quita del estado los TAP sin datos (restos de borradores viejos, o de escribir y borrar). */
+function pruneEmptyTtrTaps_() {
+  Object.keys(state.ttr.readings).forEach(function (p) {
+    if (ttrTapIsEmpty_(state.ttr.readings[p])) delete state.ttr.readings[p];
+  });
+}
+
+/** TAP con datos a medias (algo escrito pero no completo): bloquean el envío. */
+function incompleteTtrTaps_() {
+  return Object.keys(state.ttr.readings).map(Number).sort(function (a, b) { return a - b; }).filter(function (p) {
+    return !ttrTapIsComplete_(state.ttr.readings[p]);
+  });
 }
 
 function selectTap(p) {
   state.ttr.currentTap = p;
-  if (!state.ttr.readings[p]) seedTtrTapReadings_(p);
   renderTapChips();
   renderPhaseEntries();
   refreshTtr();
@@ -2863,7 +3520,8 @@ function renderTapChips() {
   var row = document.getElementById('tapChipRow');
   if (!row) return;
   row.innerHTML = tapPositions().map(function (p) {
-    var cls = 'tap-chip' + (p === state.ttr.currentTap ? ' current' : '') + (state.ttr.readings[p] ? ' filled' : '');
+    var rd = state.ttr.readings[p];
+    var cls = 'tap-chip' + (p === state.ttr.currentTap ? ' current' : '') + (ttrTapIsComplete_(rd) ? ' filled' : (rd && !ttrTapIsEmpty_(rd) ? ' partial' : ''));
     return '<div class="' + cls + '" onclick="selectTap(' + p + ')">TAP ' + p + '</div>';
   }).join('');
 }
@@ -2871,7 +3529,7 @@ function renderTapChips() {
 function renderPhaseEntries() {
   var wrap = document.getElementById('ttrPhaseEntries');
   if (!wrap || state.ttr.currentTap === null) return;
-  var readings = state.ttr.readings[state.ttr.currentTap];
+  var readings = state.ttr.readings[state.ttr.currentTap] || blankTtrTap_();
   wrap.innerHTML = getPhaseKeys().map(function (k) {
     var r = readings[k];
     return '<div class="phase-entry">' +
@@ -2886,7 +3544,9 @@ function renderPhaseEntries() {
 
 function updateReading(key, field, value) {
   var v = parseDecimal_(value); if (isNaN(v)) v = 0;
-  state.ttr.readings[state.ttr.currentTap][key][field] = v;
+  ensureTtrTap_(state.ttr.currentTap)[key][field] = v;
+  if (ttrTapIsEmpty_(state.ttr.readings[state.ttr.currentTap])) delete state.ttr.readings[state.ttr.currentTap];
+  renderTapChips(); // el chip cambia de estado al instante (no reconstruye los campos: el teclado del celular no se cierra)
   refreshTtr();
 }
 
@@ -2905,7 +3565,7 @@ function renderRepeatToggle_(toggleFn, noteFn, key, r) {
 }
 
 function toggleTtrRepeat_(phaseKey, checked) {
-  var r = state.ttr.readings[state.ttr.currentTap][phaseKey];
+  var r = ensureTtrTap_(state.ttr.currentTap)[phaseKey];
   if (checked) {
     r.valorAnterior = { measuredRatio: r.measuredRatio, excitationCurrentMa: r.excitationCurrentMa, phaseDeviationDeg: r.phaseDeviationDeg };
     r.repetida = true;
@@ -2914,12 +3574,15 @@ function toggleTtrRepeat_(phaseKey, checked) {
     r.valorAnterior = null;
     r.nota = '';
   }
+  if (ttrTapIsEmpty_(state.ttr.readings[state.ttr.currentTap])) delete state.ttr.readings[state.ttr.currentTap];
+  renderTapChips();
   renderPhaseEntries();
   refreshTtr();
 }
 
 function updateTtrNote_(phaseKey, value) {
-  state.ttr.readings[state.ttr.currentTap][phaseKey].nota = value;
+  ensureTtrTap_(state.ttr.currentTap)[phaseKey].nota = value;
+  renderTapChips();
   refreshTtr();
 }
 
@@ -3151,6 +3814,17 @@ function refreshTtr() {
 function submitTtr() {
   var btn = document.getElementById('submitTtrBtn');
   var status = document.getElementById('ttrSubmitStatus');
+  // Nada de TAP a medias: un TAP sin la relación medida de TODAS las fases saldría con error de −100 % y «RECHAZADO» en el PDF.
+  var incomplete = incompleteTtrTaps_();
+  if (incomplete.length) {
+    var faltan = incomplete.length === 1 ? 'El TAP ' + incomplete[0] + ' tiene lecturas incompletas' : 'Los TAP ' + incomplete.join(', ') + ' tienen lecturas incompletas';
+    setStatus_(status, faltan + ': falta la relación medida de alguna fase (U, V y W son obligatorias). Complete ese TAP o borre lo escrito; un TAP sin datos no se envía.', false, true);
+    return;
+  }
+  if (!Object.keys(state.ttr.readings).length) {
+    setStatus_(status, 'Registre al menos un TAP con la relación medida de las tres fases antes de enviar.', false, true);
+    return;
+  }
   var editingId = state.editingDraftTestId && state.editingTestType === 'TTR' ? state.editingDraftTestId : null;
   btn.disabled = true;
   setStatus_(status, editingId ? 'Guardando cambios…' : 'Enviando…', false);
@@ -3166,7 +3840,7 @@ function submitTtr() {
     .then(function (data) {
       setStatus_(status, (editingId ? 'Borrador actualizado · veredicto preliminar: ' : 'Guardada como borrador · veredicto preliminar: ') + data.calculated_results.overallVerdict + ' · pendiente de certificación', true);
       clearDraft_('mya_draft_ttr_' + state.currentTransformerId);
-      if (editingId) { state.editingDraftTestId = null; state.editingTestType = null; }
+      if (editingId) { finishEditingForm_('TTR'); showToast_('Borrador actualizado', 'success'); } else { adoptCreatedDraft_('TTR', data, renderTtrFormContext, status); }
       return callApi('listTests', 'GET', { transformer_id: state.currentTransformerId });
     })
     .then(function (tests) {
@@ -3263,6 +3937,65 @@ function updateWrResistanceUnit_(side, unit) {
   refreshWindingLight_(); // guarda el borrador con la unidad elegida
 }
 
+/** DEVANADOS — «completo» (brief v6.2): la resistencia de TODAS las fases de ese devanado es un número > 0. AT: H1-H2, H2-H3 y H3-H1 (una sola fase en monofásico);
+ *  BT: X1-X2, X2-X3 y X3-X1 (una en monofásico). La temperatura del devanado trae 25 °C por defecto y no cuenta. «Vacío» = todas en 0, sin «repetí» ni nota.
+ *  Un valor 0 distorsiona el promedio (y con TODAS en 0 el servidor daba «APROBADO» con 0 Ω: división 0/0). */
+function wrPhasesComplete_(phases, expectedKeys) {
+  return !!phases && expectedKeys.every(function (k) {
+    var r = phases[k];
+    return r && typeof r.resistanceOhm === 'number' && isFinite(r.resistanceOhm) && r.resistanceOhm > 0;
+  });
+}
+function wrPhasesEmpty_(phases) {
+  return Object.keys(phases || {}).every(function (k) { var r = phases[k]; return !r || (!r.resistanceOhm && !r.repetida && !r.nota); });
+}
+function wrPrimaryKeys_() { return Object.keys(defaultWrPhases_()); }
+/** 'complete' | 'partial' | 'empty' del TAP de AT `p`. */
+function wrTapState_(p) {
+  var tap = state.wr.readings[p];
+  if (!tap) return 'empty';
+  if (wrPhasesComplete_(tap.phases, wrPrimaryKeys_())) return 'complete';
+  return wrPhasesEmpty_(tap.phases) ? 'empty' : 'partial';
+}
+function wrSecondaryState_() {
+  var sec = state.wr.secondary;
+  if (!sec) return 'empty';
+  if (wrPhasesComplete_(sec.phases, getSecondaryPhaseKeys_())) return 'complete';
+  return wrPhasesEmpty_(sec.phases) ? 'empty' : 'partial';
+}
+/** Quita los TAP en 0 heredados de borradores viejos (no son datos); siempre queda al menos un TAP en blanco para poder trabajar. */
+function pruneEmptyWrTaps_() {
+  Object.keys(state.wr.readings).forEach(function (p) {
+    if (wrTapState_(Number(p)) === 'empty') delete state.wr.readings[p];
+  });
+  var left = Object.keys(state.wr.readings).map(Number).sort(function (a, b) { return a - b; });
+  if (!left.length) {
+    var first = suggestedStartingTap_() || 1;
+    state.wr.readings[first] = { windingTemperatureC: 25, phases: defaultWrPhases_() };
+    left = [first];
+  }
+  if (!state.wr.readings[state.wr.currentTap]) state.wr.currentTap = left[0];
+}
+/** Texto de lo que impide enviar (null = todo en orden). */
+function windingSubmitProblem_() {
+  var nFases = wrPrimaryKeys_().length;
+  var que = nFases > 1 ? 'la resistencia de las ' + nFases + ' fases (mayor que 0)' : 'la resistencia (mayor que 0)';
+  if (state.wr.primario_realizado !== false) {
+    var taps = Object.keys(state.wr.readings).map(Number).sort(function (a, b) { return a - b; });
+    var bad = taps.filter(function (p) { return wrTapState_(p) !== 'complete'; });
+    if (bad.length) {
+      return (bad.length === 1 ? 'El TAP ' + bad[0] + ' de AT está ' : 'Los TAP ' + bad.join(', ') + ' de AT están ') +
+        (bad.every(function (p) { return wrTapState_(p) === 'empty'; }) ? 'vacío' + (bad.length === 1 ? '' : 's') : 'incompleto' + (bad.length === 1 ? '' : 's')) +
+        ': falta ' + que + '. Complételo, quítelo con «Quitar TAP actual», o desmarque «Primario» si no lo probó; un TAP sin datos no se envía.';
+    }
+  }
+  if (state.wr.secundario_realizado !== false && wrSecondaryState_() !== 'complete') {
+    return 'El secundario (BT) está ' + (wrSecondaryState_() === 'empty' ? 'vacío' : 'incompleto') + ': falta ' + (getSecondaryPhaseKeys_().length > 1 ? 'la resistencia de las ' + getSecondaryPhaseKeys_().length + ' fases (mayor que 0)' : 'la resistencia (mayor que 0)') +
+      '. Complételo o desmarque «Secundario» si no lo probó.';
+  }
+  return null;
+}
+
 /** Punto 4 (2026-09-13): primario y secundario ahora son cada uno opcional
  *  — el técnico marca solo lo que probó en esta visita. Ambos empiezan
  *  marcados por defecto (comportamiento histórico: siempre se pedían los
@@ -3275,6 +4008,7 @@ function resetWindingStateFromTransformer() {
   if (draft && draft.readings && Object.keys(draft.readings).length) {
     state.wr.readings = draft.readings;
     state.wr.currentTap = Object.keys(draft.readings).map(Number).sort(function (a, b) { return a - b; })[0];
+    pruneEmptyWrTaps_();
     state.wr.secondary = draft.secondary || defaultWrSecondary_();
     state.wr.primario_realizado = draft.primario_realizado !== false;
     state.wr.secundario_realizado = draft.secundario_realizado !== false;
@@ -3361,7 +4095,8 @@ function renderWrTapChips() {
   if (!row) return;
   var taps = Object.keys(state.wr.readings).map(Number).sort(function (a, b) { return a - b; });
   row.innerHTML = taps.map(function (p) {
-    var cls = 'tap-chip filled' + (p === state.wr.currentTap ? ' current' : '');
+    var st = wrTapState_(p);
+    var cls = 'tap-chip' + (st === 'complete' ? ' filled' : (st === 'partial' ? ' partial' : '')) + (p === state.wr.currentTap ? ' current' : '');
     return '<div class="' + cls + '" onclick="selectWrTap(' + p + ')">TAP ' + p + '</div>';
   }).join('');
   document.getElementById('wrTapCountLabel').textContent = taps.length;
@@ -3402,6 +4137,7 @@ function updateWrPhase(key, value) {
   var phases = state.wr.readings[state.wr.currentTap].phases;
   if (!phases[key]) phases[key] = { resistanceOhm: 0, repetida: false, nota: '', valorAnterior: null };
   phases[key].resistanceOhm = v * wrResistanceUnitFactor_('Primary');
+  renderWrTapChips();
   refreshWindingLight_();
 }
 
@@ -3421,6 +4157,7 @@ function toggleWrRepeat_(phaseKey, checked) {
 
 function updateWrNote_(phaseKey, value) {
   state.wr.readings[state.wr.currentTap].phases[phaseKey].nota = value;
+  renderWrTapChips();
   refreshWindingLight_();
 }
 
@@ -3633,6 +4370,13 @@ function submitWinding() {
     return;
   }
 
+  // Nada de TAP/secundario a medias o en 0: un 0 distorsiona el promedio y las desviaciones (y todo en 0 salía «APROBADO» con 0 Ω).
+  var problem = windingSubmitProblem_();
+  if (problem) {
+    setStatus_(status, problem, false, true);
+    return;
+  }
+
   btn.disabled = true;
   setStatus_(status, editingId ? 'Guardando cambios…' : 'Enviando…', false);
 
@@ -3647,7 +4391,7 @@ function submitWinding() {
     .then(function (data) {
       setStatus_(status, (editingId ? 'Borrador actualizado · veredicto preliminar: ' : 'Guardada como borrador · veredicto preliminar: ') + data.calculated_results.overallVerdict + ' · pendiente de certificación', true);
       clearDraft_('mya_draft_wr_' + state.currentTransformerId);
-      if (editingId) { state.editingDraftTestId = null; state.editingTestType = null; }
+      if (editingId) { finishEditingForm_('RESISTENCIA_DEVANADOS'); showToast_('Borrador actualizado', 'success'); } else { adoptCreatedDraft_('RESISTENCIA_DEVANADOS', data, renderWindingFormContext, status); }
       return callApi('listTests', 'GET', { transformer_id: state.currentTransformerId });
     })
     .then(function (tests) {
@@ -3702,8 +4446,68 @@ function emptyOilState_() {
     fisicoquimico_realizado: false, dga_realizado: false, pcb_realizado: false,
     agua_ppm: null, rigidez_dielectrica_kv: null, tension_interfacial_dinas_cm: null,
     numero_acido_mg_koh_g: null, densidad_relativa: null, color_astm: '', examen_visual: '',
+    rigidez_metodo: '',
+    pcb_metodo: '', pcb_incert_valor: null, pcb_incert_unidad: '', pcb_menor_que: false, pcb_limite: null,
     dga: {}, pcb: {}
   };
+}
+
+/** Métodos de PCB de la lista (texto exacto que se guarda y se imprime; sin años ni ediciones). «Otro» = texto libre. */
+var OIL_PCB_METODOS_ = ['ASTM D4059', 'EPA 8082A', 'IEC 61619', 'EN 12766-1', 'ASTM D6160'];
+
+/** El valor guardado manda: si coincide EXACTO con la lista se elige esa opción; si hay otro texto (p. ej. un borrador anterior) queda en «Otro» con ese texto. */
+function syncPcbMetodoUI_(value) {
+  var sel = document.getElementById('oilPcbMetodoSel'), input = document.getElementById('oilPcbMetodo');
+  var v = String(value || '');
+  if (OIL_PCB_METODOS_.indexOf(v) !== -1) { sel.value = v; input.hidden = true; }
+  else if (v) { sel.value = '__otro'; input.hidden = false; }
+  else { sel.value = ''; input.hidden = true; }
+  input.value = v;
+}
+
+/** Cambio en la lista: una opción de la lista rellena el método tal cual; «Otro» abre el campo de texto (vacío si venía de la lista). */
+function onPcbMetodoSelect_() {
+  var sel = document.getElementById('oilPcbMetodoSel'), input = document.getElementById('oilPcbMetodo');
+  if (sel.value === '__otro') {
+    if (OIL_PCB_METODOS_.indexOf(input.value) !== -1) input.value = '';
+    input.hidden = false;
+    input.focus();
+  } else {
+    input.value = sel.value;
+    input.hidden = true;
+  }
+  refreshOil();
+}
+
+/** Pone en pantalla los datos nuevos del aceite (método de rigidez y datos del método/incertidumbre de PCB). */
+function applyOilMethodFieldsToForm_() {
+  document.getElementById('oilRigidezMetodo').value = state.oil.rigidez_metodo || '';
+  syncPcbMetodoUI_(state.oil.pcb_metodo);
+  document.getElementById('oilPcbIncertValor').value = state.oil.pcb_incert_valor != null ? state.oil.pcb_incert_valor : '';
+  document.getElementById('oilPcbIncertUnidad').value = state.oil.pcb_incert_unidad || '';
+  document.getElementById('oilPcbMenorQue').value = state.oil.pcb_menor_que ? 'si' : 'no';
+  document.getElementById('oilPcbLimite').value = state.oil.pcb_limite != null ? state.oil.pcb_limite : '';
+  document.getElementById('oilPcbLimiteField').hidden = !state.oil.pcb_menor_que;
+  document.getElementById('oilPcbGrid').hidden = !!state.oil.pcb_menor_que;
+}
+
+/** ¿Ya hay algún valor de Aroclor escrito en pantalla? */
+function hasPcbAroclorValues_() {
+  return OIL_PCB_AROCLORES.some(function (key) { var el = document.getElementById('oilPcb_' + key); return el && String(el.value).trim() !== ''; });
+}
+
+/** «Cuantificado» ↔ «No cuantificado (< límite)». Con «No cuantificado» se ocultan los 7 Aroclores; si ya había valores se avisa ANTES y no se borra nada
+ *  (quedan en pantalla por si vuelve a «Cuantificado»; mientras tanto no se envían). */
+function onPcbResultadoChange_() {
+  var sel = document.getElementById('oilPcbMenorQue');
+  if (sel.value === 'si' && hasPcbAroclorValues_()) {
+    sel.value = 'no'; // se queda como estaba hasta que confirme
+    appConfirm_('Ya escribió valores de Aroclor. Con «No cuantificado (< límite)» esos valores no se envían ni se imprimen (se conservan en pantalla por si vuelve a «Cuantificado»).\n\n¿Cambiar a «No cuantificado»?', 'Cambiar').then(function (ok) {
+      if (ok) { sel.value = 'si'; refreshOil(); }
+    });
+    return;
+  }
+  refreshOil();
 }
 
 function resetOilStateFromTransformer() {
@@ -3743,6 +4547,7 @@ function resetOilStateFromTransformer() {
     var el = document.getElementById('oilPcb_' + key);
     if (el) el.value = state.oil.pcb[key] != null ? state.oil.pcb[key] : '';
   });
+  applyOilMethodFieldsToForm_();
 }
 
 function toggleOilSection_(section) {
@@ -3770,7 +4575,8 @@ function calculateOilPreview_(readings) {
     var rigidez = readings.rigidez_dielectrica_kv, agua = readings.agua_ppm,
       acidez = readings.numero_acido_mg_koh_g, tension = readings.tension_interfacial_dinas_cm;
     var isNum = function (v) { return typeof v === 'number' && !isNaN(v); };
-    var anyFqValue = isNum(rigidez) || isNum(agua) || isNum(acidez) || isNum(tension);
+    var densidad = readings.densidad_relativa, examenVisual = String(readings.examen_visual == null ? '' : readings.examen_visual).trim();
+    var anyFqValue = isNum(rigidez) || isNum(agua) || isNum(acidez) || isNum(tension) || isNum(densidad) || examenVisual !== '';
     if (anyFqValue) {
       // Cada umbral solo se evalúa si su parámetro fue capturado: un análisis
       // parcial (p. ej. solo rigidez + acidez) igual puede detectar un problema
@@ -3779,6 +4585,7 @@ function calculateOilPreview_(readings) {
       var fqVerdict, fqSeverity;
       if ((isNum(acidez) && acidez >= OIL_ACIDEZ_MAX) || (isNum(tension) && tension <= OIL_TENSION_INTERFACIAL_MIN)) { fqVerdict = 'REQUIERE REGENERACIÓN / CAMBIO'; fqSeverity = 3; }
       else if ((isNum(rigidez) && rigidez <= OIL_RIGIDEZ_MIN) || (isNum(agua) && agua >= OIL_HUMEDAD_MAX)) { fqVerdict = 'REQUIERE TERMOVACÍO'; fqSeverity = 2; }
+      else if ((isNum(densidad) && !(densidad >= OIL_DENSIDAD_RANGO.min && densidad < OIL_DENSIDAD_RANGO.max)) || (examenVisual !== '' && !oilExamenVisualCumple_(examenVisual))) { fqVerdict = 'NO APROBADO'; fqSeverity = 2; }
       else { fqVerdict = complete ? 'APROBADO' : 'APROBADO (datos parciales)'; fqSeverity = 1; }
       sections.fisicoquimico = { verdict: fqVerdict, complete: complete };
       consider(fqVerdict, fqSeverity);
@@ -3797,9 +4604,13 @@ function calculateOilPreview_(readings) {
       var v = readings[key];
       if (typeof v === 'number' && !isNaN(v)) total += v;
     });
-    var contaminado = total >= OIL_PCB_LIMITE_PPM;
+    // Resultado «<»: sin total numérico; el límite de cuantificación debe ser > 0 y < 50 (igual que el backend).
+    var menorQue = readings.pcb_menor_que === true;
+    var loq = readings.pcb_limite_cuantificacion;
+    var loqOk = typeof loq === 'number' && !isNaN(loq) && loq > 0 && loq < OIL_PCB_LIMITE_PPM;
+    var contaminado = !menorQue && total >= OIL_PCB_LIMITE_PPM;
     var pcbVerdict = contaminado ? 'Contaminado — requiere manejo especial (Res. 222 de 2011, MinAmbiente)' : 'No contaminado';
-    sections.pcb = { totalPcbPpm: total, verdict: pcbVerdict };
+    sections.pcb = { totalPcbPpm: menorQue ? null : total, menorQue: menorQue, limiteCuantificacion: menorQue ? loq : null, limiteInvalido: menorQue && !loqOk, verdict: pcbVerdict };
     consider(pcbVerdict, contaminado ? 3 : 1);
   }
 
@@ -3825,10 +4636,13 @@ function renderOilPreview() {
   }
   if (state.oil.pcb_realizado) {
     var pcb = result.sections.pcb;
-    rows.push(['PCB · Total', pcb.totalPcbPpm.toFixed(2) + ' ppm', 'pending']);
-    rows.push(['PCB · Veredicto', pcb.verdict, pcb.verdict === 'No contaminado' ? 'ok' : 'bad']);
-    document.getElementById('oilPcbTotal').textContent = pcb.totalPcbPpm.toFixed(2) + ' ppm';
-    document.getElementById('oilPcbVerdictLabel').textContent = pcb.verdict;
+    var pcbTotalText = pcb.menorQue
+      ? (pcb.limiteInvalido ? 'Indica un límite > 0 y < ' + OIL_PCB_LIMITE_PPM + ' mg/kg' : 'Inferior al límite de cuantificación (< ' + pcb.limiteCuantificacion + ' mg/kg)')
+      : pcb.totalPcbPpm.toFixed(2) + ' ppm';
+    rows.push(['PCB · Total', pcbTotalText, 'pending']);
+    rows.push(['PCB · Veredicto', pcbVerdictDisplay_(pcb.verdict, pcb), pcb.verdict === 'No contaminado' ? 'ok' : 'bad']);
+    document.getElementById('oilPcbTotal').textContent = pcbTotalText;
+    document.getElementById('oilPcbVerdictLabel').textContent = pcbVerdictDisplay_(pcb.verdict, pcb);
   }
 
   document.getElementById('oilPreviewRows').innerHTML = rows.length
@@ -3847,9 +4661,20 @@ function renderOilPreview() {
   var bannerCls = 'verdict-banner';
   if (result.overallVerdict === 'APROBADO' || result.overallVerdict === 'No contaminado') bannerCls += ' success';
   else if (result.overallVerdict === 'REQUIERE TERMOVACÍO') bannerCls += ' warning';
-  else if (result.overallVerdict === 'REQUIERE REGENERACIÓN / CAMBIO' || result.overallVerdict.indexOf('Contaminado') === 0) bannerCls += ' danger';
+  else if (result.overallVerdict === 'REQUIERE REGENERACIÓN / CAMBIO' || result.overallVerdict === 'NO APROBADO' || result.overallVerdict.indexOf('Contaminado') === 0) bannerCls += ' danger';
   banner.className = bannerCls;
-  banner.innerHTML = 'Dictamen: ' + result.overallVerdict;
+  banner.innerHTML = 'Dictamen: ' + (result.overallVerdict === 'No contaminado' ? pcbVerdictDisplay_(result.overallVerdict, result.sections.pcb) : result.overallVerdict);
+}
+
+/** Texto a MOSTRAR del veredicto de PCB. «No contaminado» no se muestra: un resultado «<» solo dice que no se alcanzó a cuantificar, no que no haya PCB
+ *  (brief v8.0, B9). Se usa la redacción del informe. `corto` = versión breve para una píldora. El valor interno no cambia. */
+function pcbVerdictDisplay_(verdict, pcbSection, corto) {
+  if (verdict !== 'No contaminado') return verdict;
+  if (pcbSection && pcbSection.menorQue) {
+    var l = pcbSection.limiteCuantificacion;
+    return corto ? 'PCB inferior al límite de cuantificación' : 'Inferior al límite de cuantificación' + (l ? ' (< ' + l + ' mg/kg)' : '') + ' · NO PCB (Grupo 4; < ' + OIL_PCB_LIMITE_PPM + ' ppm)';
+  }
+  return corto ? 'NO PCB (Grupo 4)' : 'NO PCB (Grupo 4; < ' + OIL_PCB_LIMITE_PPM + ' ppm)';
 }
 
 function parseOilNum_(id) {
@@ -3881,7 +4706,9 @@ function buildOilRequestBody() {
     readings.densidad_relativa = state.oil.densidad_relativa;
     readings.color_astm = state.oil.color_astm || null;
     readings.examen_visual = state.oil.examen_visual || null;
+    readings.rigidez_metodo = state.oil.rigidez_metodo || null;
   } else {
+    readings.rigidez_metodo = null;
     readings.agua_ppm = null;
     readings.rigidez_dielectrica_kv = null;
     readings.tension_interfacial_dinas_cm = null;
@@ -3895,8 +4722,14 @@ function buildOilRequestBody() {
     readings[g.key] = state.oil.dga_realizado ? state.oil.dga[g.key] : null;
   });
   OIL_PCB_AROCLORES.forEach(function (key) {
-    readings[key] = state.oil.pcb_realizado ? state.oil.pcb[key] : null;
+    readings[key] = state.oil.pcb_realizado && !state.oil.pcb_menor_que ? state.oil.pcb[key] : null; // «No cuantificado»: los Aroclores no se envían
   });
+  // Método e incertidumbre de PCB: datos del análisis, sin valor por defecto (brief v4.0).
+  readings.pcb_metodo = state.oil.pcb_realizado ? (state.oil.pcb_metodo || null) : null;
+  readings.pcb_incertidumbre_valor = state.oil.pcb_realizado ? state.oil.pcb_incert_valor : null;
+  readings.pcb_incertidumbre_unidad = state.oil.pcb_realizado ? (state.oil.pcb_incert_unidad || null) : null;
+  readings.pcb_menor_que = state.oil.pcb_realizado ? !!state.oil.pcb_menor_que : false;
+  readings.pcb_limite_cuantificacion = state.oil.pcb_realizado && state.oil.pcb_menor_que ? state.oil.pcb_limite : null;
 
   return { transformer_id: state.currentTransformerId, operador_nombre: getOperatorName_(), readings: readings };
 }
@@ -3919,6 +4752,15 @@ function refreshOil() {
   OIL_DGA_GASES.forEach(function (g) { state.oil.dga[g.key] = parseOilNum_('oilDga_' + g.key); });
   OIL_PCB_AROCLORES.forEach(function (key) { state.oil.pcb[key] = parseOilNum_('oilPcb_' + key); });
 
+  state.oil.rigidez_metodo = document.getElementById('oilRigidezMetodo').value || '';
+  state.oil.pcb_metodo = document.getElementById('oilPcbMetodo').value.trim();
+  state.oil.pcb_incert_valor = parseOilNum_('oilPcbIncertValor');
+  state.oil.pcb_incert_unidad = document.getElementById('oilPcbIncertUnidad').value || '';
+  state.oil.pcb_menor_que = document.getElementById('oilPcbMenorQue').value === 'si';
+  state.oil.pcb_limite = parseOilNum_('oilPcbLimite');
+  document.getElementById('oilPcbLimiteField').hidden = !state.oil.pcb_menor_que;
+  document.getElementById('oilPcbGrid').hidden = state.oil.pcb_menor_que;
+
   renderOilPreview();
   saveDraft_('mya_draft_oil_' + state.currentTransformerId, state.oil);
 }
@@ -3930,6 +4772,30 @@ function submitOil() {
 
   if (!state.oil.fisicoquimico_realizado && !state.oil.dga_realizado && !state.oil.pcb_realizado) {
     setStatus_(status, 'Activa al menos una sección (Fisicoquímico, DGA o PCB) antes de enviar', false, true);
+    return;
+  }
+
+  // Con PCB activo el método de análisis es obligatorio (la incertidumbre es opcional).
+  if (state.oil.pcb_realizado && !String(state.oil.pcb_metodo || '').trim()) {
+    setStatus_(status, 'Elija el método de análisis de PCB de la lista (o «Otro» y escríbalo, tal como lo informa el laboratorio) antes de enviar', false, true);
+    return;
+  }
+
+  // Fisicoquímico o DGA activados sin ningún dato se imprimirían vacíos («—»): se pide un dato o desactivar la sección (brief v7.0).
+  var o = state.oil;
+  var fqTiene = [o.agua_ppm, o.rigidez_dielectrica_kv, o.tension_interfacial_dinas_cm, o.numero_acido_mg_koh_g, o.densidad_relativa].some(function (v) { return typeof v === 'number' && !isNaN(v); }) ||
+    String(o.color_astm || '').trim() !== '' || String(o.examen_visual || '').trim() !== '';
+  if (o.fisicoquimico_realizado && !fqTiene) {
+    setStatus_(status, 'La sección Fisicoquímico está activada pero no tiene ningún dato: digite al menos un ensayo o desactive la sección', false, true);
+    return;
+  }
+  if (o.dga_realizado && !OIL_DGA_GASES.some(function (g) { return typeof o.dga[g.key] === 'number' && !isNaN(o.dga[g.key]); })) {
+    setStatus_(status, 'La sección DGA está activada pero no tiene ningún valor de gas: digite al menos uno o desactive la sección', false, true);
+    return;
+  }
+  // PCB «Cuantificado» sin ningún Aroclor digitado daría 0 ppm y «No contaminado» sin haberse medido: se pide un valor o «No cuantificado».
+  if (state.oil.pcb_realizado && !state.oil.pcb_menor_que && !OIL_PCB_AROCLORES.some(function (k) { return typeof state.oil.pcb[k] === 'number' && !isNaN(state.oil.pcb[k]); })) {
+    setStatus_(status, 'Digite al menos un valor de Aroclor, o elija «No cuantificado (< límite)» si el laboratorio reportó «<»', false, true);
     return;
   }
 
@@ -3946,7 +4812,7 @@ function submitOil() {
     .then(function (data) {
       setStatus_(status, (editingId ? 'Borrador actualizado · dictamen preliminar: ' : 'Guardada como borrador · dictamen preliminar: ') + data.calculated_results.overallVerdict + ' · pendiente de certificación', true);
       clearDraft_('mya_draft_oil_' + state.currentTransformerId);
-      if (editingId) { state.editingDraftTestId = null; state.editingTestType = null; }
+      if (editingId) { finishEditingForm_('ACEITE_DIELECTRICO'); showToast_('Borrador actualizado', 'success'); } else { adoptCreatedDraft_('ACEITE_DIELECTRICO', data, renderOilFormContext, status); }
       return callApi('listTests', 'GET', { transformer_id: state.currentTransformerId });
     })
     .then(function (tests) {
@@ -4187,7 +5053,7 @@ function renderInsulationPreview() {
   var banner = document.getElementById('insulationVerdictBanner');
   if (esSimple) {
     banner.className = 'verdict-banner';
-    banner.innerHTML = 'Lecturas registradas (método simple, sin DAR/IP)';
+    banner.innerHTML = 'Lecturas registradas (medición puntual, sin DAR/IP)';
   } else {
     banner.className = 'verdict-banner ' + (result.verdict === 'APROBADO' ? 'success' : result.verdict === 'OBSERVADO' ? 'warning' : 'danger');
     banner.innerHTML = 'Veredicto: ' + result.verdict;
@@ -4234,10 +5100,34 @@ function refreshInsulationLight_() {
   saveDraft_('mya_draft_insulation_' + state.currentTransformerId, state.insulation);
 }
 
+/** Texto de lo que impide enviar el aislamiento (null = en orden). Completo: R 30 s, R 60 s y R 10 min > 0 en cada combinación; Simple: resistencia > 0. */
+function insulationSubmitProblem_() {
+  var esSimple = state.insulation.metodo === 'simple';
+  var faltan = [];
+  Object.keys(state.insulation.combinations).forEach(function (k) {
+    var r = state.insulation.combinations[k], f = [];
+    if (esSimple) {
+      if (!(r.resistenciaValor > 0)) f.push('la resistencia');
+    } else {
+      if (!(r.r30sMegaohm > 0)) f.push('R 30 s');
+      if (!(r.r60sMegaohm > 0)) f.push('R 60 s');
+      if (!(r.r10minMegaohm > 0)) f.push('R 10 min');
+    }
+    if (f.length) faltan.push(k + ': ' + f.join(', '));
+  });
+  return faltan.length ? 'Faltan lecturas (deben ser mayores que 0) — ' + faltan.join(' · ') + '.' : null;
+}
+
 function submitInsulation() {
   var btn = document.getElementById('submitInsulationBtn');
   var status = document.getElementById('insulationSubmitStatus');
   var editingId = state.editingDraftTestId && state.editingTestType === 'AISLAMIENTO' ? state.editingDraftTestId : null;
+  // Lecturas obligatorias > 0 en las 3 combinaciones (el servidor ya las exige): el mensaje dice cuál falta en vez de un error genérico.
+  var insProblem = insulationSubmitProblem_();
+  if (insProblem) {
+    setStatus_(status, insProblem, false, true);
+    return;
+  }
   btn.disabled = true;
   setStatus_(status, editingId ? 'Guardando cambios…' : 'Enviando…', false);
 
@@ -4252,7 +5142,7 @@ function submitInsulation() {
     .then(function (data) {
       setStatus_(status, (editingId ? 'Borrador actualizado · veredicto preliminar: ' : 'Guardada como borrador · veredicto preliminar: ') + data.calculated_results.overallVerdict + ' · pendiente de certificación', true);
       clearDraft_('mya_draft_insulation_' + state.currentTransformerId);
-      if (editingId) { state.editingDraftTestId = null; state.editingTestType = null; }
+      if (editingId) { finishEditingForm_('AISLAMIENTO'); showToast_('Borrador actualizado', 'success'); } else { adoptCreatedDraft_('AISLAMIENTO', data, renderInsulationFormContext, status); }
       return callApi('listTests', 'GET', { transformer_id: state.currentTransformerId });
     })
     .then(function (tests) {
@@ -4632,7 +5522,7 @@ function handleDeleteCalibracion_(id) {
     .then(function () { loadCalibracionesAndRender_(); showToast_('Instrumento eliminado', 'success'); })
     .catch(function (err) {
       if (err.status === 402 || err.status === 403) return;
-      alert('No se pudo eliminar: ' + err.message);
+      appAlert_('No se pudo eliminar: ' + err.message);
     });
 }
 
@@ -5261,7 +6151,7 @@ function handleDeleteOferta_() {
     })
     .catch(function (err) {
       if (err.status === 402 || err.status === 403) return;
-      alert('No se pudo eliminar: ' + err.message);
+      appAlert_('No se pudo eliminar: ' + err.message);
     });
 }
 

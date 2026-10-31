@@ -267,7 +267,7 @@ tr.rowlink:hover td { background: var(--surface-alt); }
 .detail-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; margin-bottom: 18px; flex-wrap: wrap; }
 .detail-head h1 { font-size: 24px; }
 .detail-head .meta { color: var(--text-muted); font-size: 12.5px; margin-top: 4px; }
-.detail-head .actions { display: flex; gap: 8px; }
+.detail-head .actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .badges { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
 
 .spec-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 0; }
@@ -319,6 +319,10 @@ tr.rowlink:hover td { background: var(--surface-alt); }
 .status-line.error { color: var(--danger); }
 .status-line.ok { color: var(--success-text); }
 .status-line[hidden] { display: none; }
+/* Aviso de operación (certificar / generar PDF): se queda visible bajo la barra superior sin mover la página. */
+.op-status { position: sticky; top: var(--topbar-h, 64px); z-index: 4; margin: 0 0 14px; padding: 10px 14px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 2px 8px rgba(10,14,20,0.12); font-size: 13px; }
+.op-status.error { border-color: var(--danger); }
+.op-status.ok { border-color: var(--success-text); }
 
 /* ---------- Fullscreen shells (login / suspended) ---------- */
 .fullscreen-shell {
@@ -400,6 +404,7 @@ tr.rowlink:hover td { background: var(--surface-alt); }
 }
 .tap-chip:active { transform: scale(0.95); }
 .tap-chip.current { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.tap-chip.partial:not(.current):not(.filled) { border-color: var(--warning-border, #d9a441); color: var(--warning-text); background: var(--warning-bg); }
 .tap-chip.filled:not(.current) { border-color: var(--success-border); color: var(--success-text); background: var(--success-bg); }
 
 .phase-entry-grid { padding: 14px 18px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
@@ -639,3 +644,13 @@ table.matrix-table input:disabled { background: var(--surface-alt); color: var(-
 @media (prefers-reduced-motion: reduce) {
   .action-sheet, .bottom-nav-fab, .btn, .tap-chip, .modal, .toast { transition: none; }
 }
+
+/* Foto de placa: vista previa con el mismo recuadro del informe (4:3, fondo gris claro) */
+.plate-preview { margin-top: 8px; }
+.plate-preview-box { width: 231px; height: 173px; background: #EEF0F2; border: 1px solid var(--border); border-radius: 4px; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.plate-preview-box img { max-width: 100%; max-height: 100%; object-fit: contain; display: block; }
+.plate-preview-cap { font-size: 11px; color: var(--text-muted); margin-top: 4px; }
+.plate-preview-warn { font-size: 11.5px; color: var(--warning-text); margin-top: 4px; }
+.plate-preview-err { font-size: 12px; color: var(--danger); margin-top: 4px; }
+.plate-preview-msg { font-size: 12px; color: var(--text-muted); }
+.plate-preview-confirm { display: flex; gap: 6px; align-items: center; font-size: 12px; margin-top: 6px; }

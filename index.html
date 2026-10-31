@@ -294,9 +294,11 @@
         </div>
         <div class="field"><label>A&ntilde;o de fabricaci&oacute;n</label><input class="mono" id="editTrfYear" type="text" inputmode="numeric" pattern="[0-9]*"></div>
         <div class="field">
-          <label>Foto de la placa</label>
+          <label>Foto del transformador</label>
           <input id="editTrfPlatePhoto" type="file" accept="image/*" capture="environment">
           <div class="field-note" id="editTrfPlatePhotoNote"></div>
+          <div class="field-note">Fotografíe el transformador de frente, con buena luz y enfocado, con el celular ACOSTADO (horizontal): así llena el recuadro del informe.</div>
+          <div class="plate-preview" id="editTrfPlatePhotoPreview" hidden></div>
         </div>
         <div class="field">
           <label>N&uacute;mero de posiciones del cambiador de tomas</label>
@@ -467,8 +469,10 @@
                 <input class="mono" id="newTrfPosActualTap" type="text" inputmode="numeric" pattern="[0-9]*" placeholder="igual al nominal (por defecto)">
               </div>
               <div class="field" style="min-width:170px;">
-                <label>Foto de la placa</label>
+                <label>Foto del transformador</label>
                 <input id="newTrfPlatePhoto" type="file" accept="image/*" capture="environment">
+                <div class="field-note">Fotografíe el transformador de frente, con buena luz y enfocado, con el celular ACOSTADO (horizontal): así llena el recuadro del informe.</div>
+                <div class="plate-preview" id="newTrfPlatePhotoPreview" hidden></div>
               </div>
             </div>
             <div class="form-field-block" style="border-bottom:none; padding-bottom:0;">
@@ -484,7 +488,7 @@
               <button class="btn primary" type="submit" id="createTransformerBtn">Crear equipo</button>
             </div>
           </form>
-          <div class="field-note" style="padding:0 18px 8px;">Se crea con un <code>tap_config</code> por defecto (5 TAPs, ±2.5&nbsp;%) &mdash; edítalo desde el detalle del equipo si es distinto. Todas las características de placa son opcionales y se pueden completar después desde "Editar equipo".</div>
+          <div class="field-note" style="padding:0 18px 8px;">Se crea con 5 posiciones del cambiador de tomas (TAP) y un paso de ±2.5&nbsp;% &mdash; cámbialo desde «Editar equipo» si el equipo es distinto. Todas las características de placa son opcionales y se pueden completar después desde "Editar equipo".</div>
           <div class="status-line" id="createTransformerStatus" hidden style="padding:0 18px 14px;"></div>
         </div>
 
@@ -532,12 +536,10 @@
             <button class="btn" onclick="showView('winding-form')">Resistencia de devanados</button>
             <button class="btn" onclick="showView('insulation-form')">Resistencia de aislamiento</button>
             <button class="btn primary" onclick="showView('ttr-form')">Registrar lectura TTR</button>
-            <button class="btn success" id="certifyElectricalBtn" onclick="handleCertifyElectricalReport_()" hidden>Certificar Pruebas Eléctricas</button>
-            <button class="btn" id="regenerateElectricalBtn" onclick="openRegenerateReportModal_()" hidden>Regenerar informe eléctrico</button>
             <button class="btn" id="generateHistoryReportBtn" onclick="handleGenerateYearlyHistoryReport_()">Generar informe de historial</button>
           </div>
         </div>
-        <div class="status-line" id="certifyElectricalStatus" hidden style="margin:-8px 0 14px;"></div>
+        <div class="status-line op-status" data-extra-class="op-status" id="certifyElectricalStatus" hidden></div>
 
         <div class="panel">
           <div class="spec-grid" id="detailSpecGrid"></div>
@@ -554,6 +556,19 @@
           <div id="yearlyBehaviorBody" style="padding: 0 18px 18px;"></div>
         </div>
 
+        <div class="panel" id="reportsPanel" hidden>
+          <div class="panel-head"><h2>Generar informes (PDF)</h2><span class="hint">Certificar no genera PDF</span></div>
+          <div style="padding: 0 18px 12px;">
+            <p class="field-note" style="margin:0 0 8px;"><strong>Todas las pruebas eléctricas ofertadas en un solo PDF:</strong></p>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button class="btn success" id="certifyElectricalBtn" onclick="handleCertifyElectricalReport_()" hidden>Generar PDF combinado (todas las pruebas)</button>
+              <button class="btn" id="regenerateElectricalBtn" onclick="openRegenerateReportModal_()" hidden>Regenerar informe eléctrico</button>
+            </div>
+            <div class="status-line" id="reportsHint" hidden style="padding:8px 0 0;"></div>
+          </div>
+          <div id="reportsPanelBody" style="padding: 0 18px 18px;"></div>
+        </div>
+
         <div class="panel">
           <div class="panel-head"><h2>Historial de pruebas</h2></div>
           <p class="field-note" style="padding:0 18px 12px;">Toda prueba que envíes queda primero como <strong>Borrador</strong>, esperando revisión. Un Supervisor o Administrador debe certificarla para que quede definitiva y se genere su informe — mientras siga en Borrador, la puedes editar o un Supervisor/Administrador puede rechazarla.</p>
@@ -564,6 +579,9 @@
                 <tr><td colspan="7" class="empty-note">Selecciona un transformador para ver su historial.</td></tr>
               </tbody>
             </table>
+          </div>
+          <div style="padding: 12px 18px;">
+            <button type="button" class="btn success" id="certifyAllBtn" onclick="handleCertifyAllDrafts_()" hidden>Certificar todas las pruebas en Borrador</button>
           </div>
         </div>
       </div>
@@ -886,8 +904,17 @@
                     <input class="mono" id="oilAgua" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*" oninput="refreshOil()">
                   </div>
                   <div class="field">
-                    <label>Rigidez diel&eacute;ctrica, VDE 2mm &mdash; ASTM D1816-12(2019) (kV)</label>
+                    <label>Rigidez diel&eacute;ctrica (kV)</label>
                     <input class="mono" id="oilRigidez" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*" oninput="refreshOil()">
+                  </div>
+                  <div class="field">
+                    <label>Rigidez &mdash; m&eacute;todo y separaci&oacute;n de electrodos</label>
+                    <select id="oilRigidezMetodo" onchange="refreshOil()">
+                      <option value="">&mdash; sin registrar &mdash;</option>
+                      <option value="D877">ASTM D877</option>
+                      <option value="D1816_1MM">ASTM D1816 &middot; 1 mm</option>
+                      <option value="D1816_2MM">ASTM D1816 &middot; 2 mm</option>
+                    </select>
                   </div>
                   <div class="field">
                     <label>Tensi&oacute;n interfacial &mdash; ASTM D971-20 (dinas/cm)</label>
@@ -946,9 +973,48 @@
                   <input type="checkbox" id="oilSectionPcb" onchange="toggleOilSection_('pcb')">
                   <h2>Cromatograf&iacute;a de PCB</h2>
                 </span>
-                <span class="hint">ASTM D4059-00(2018) &middot; ente acreditado IDEAM</span>
+                <span class="hint">M&eacute;todo e incertidumbre: los del informe del laboratorio</span>
               </label>
               <div id="oilBodyPcb" hidden>
+                <div class="phase-entry-grid-2col">
+                  <div class="field">
+                    <label>M&eacute;todo de an&aacute;lisis (obligatorio, seg&uacute;n el laboratorio)</label>
+                    <select id="oilPcbMetodoSel" onchange="onPcbMetodoSelect_()">
+                      <option value="">Seleccione el m&eacute;todo&hellip;</option>
+                      <option value="ASTM D4059">ASTM D4059</option>
+                      <option value="EPA 8082A">EPA 8082A</option>
+                      <option value="IEC 61619">IEC 61619</option>
+                      <option value="EN 12766-1">EN 12766-1</option>
+                      <option value="ASTM D6160">ASTM D6160</option>
+                      <option value="__otro">Otro (escribirlo)</option>
+                    </select>
+                    <input id="oilPcbMetodo" type="text" maxlength="60" placeholder="Escriba el m&eacute;todo tal como lo informa el laboratorio" oninput="refreshOil()" hidden style="margin-top:6px;">
+                  </div>
+                  <div class="field">
+                    <label>Incertidumbre &plusmn; (opcional)</label>
+                    <input class="mono" id="oilPcbIncertValor" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*" oninput="refreshOil()">
+                  </div>
+                  <div class="field">
+                    <label>Incertidumbre &mdash; unidad (si la indica)</label>
+                    <select id="oilPcbIncertUnidad" onchange="refreshOil()">
+                      <option value="">&mdash;</option>
+                      <option value="%">%</option>
+                      <option value="mg/kg">mg/kg</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label>Resultado</label>
+                    <select id="oilPcbMenorQue" onchange="onPcbResultadoChange_()">
+                      <option value="no">Cuantificado</option>
+                      <option value="si">No cuantificado (&lt; l&iacute;mite)</option>
+                    </select>
+                    <div class="field-note">Use &quot;No cuantificado&quot; cuando el laboratorio reporta &quot;&lt; 1 mg/kg&quot; en lugar de un n&uacute;mero.</div>
+                  </div>
+                  <div class="field" id="oilPcbLimiteField" hidden>
+                    <label>L&iacute;mite de cuantificaci&oacute;n (&lt; mg/kg)</label>
+                    <input class="mono" id="oilPcbLimite" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*" oninput="refreshOil()">
+                  </div>
+                </div>
                 <div class="phase-entry-grid-3col" id="oilPcbGrid"></div>
                 <div class="result-row"><span class="phase-name">Total PCB</span><span class="mono" id="oilPcbTotal">&mdash;</span></div>
                 <div class="result-row"><span class="phase-name">Veredicto PCB</span><span class="mono" id="oilPcbVerdictLabel">&mdash;</span></div>
@@ -1033,9 +1099,9 @@
                 <label>Método</label>
                 <select id="insulationMetodo" onchange="updateInsulationMetodo_(this.value)">
                   <option value="completo" selected>Completo (DAR/IP)</option>
-                  <option value="simple">Simple (lectura al minuto)</option>
+                  <option value="simple">Medición puntual (lectura al minuto)</option>
                 </select>
-                <div class="field-note">"Simple" es para cuando en campo solo se tomó una lectura de resistencia (ej. al minuto), sin las lecturas adicionales de tiempo que arman el DAR/IP — no exige esos datos.</div>
+                <div class="field-note">"Medición puntual" es para cuando en campo solo se tomó una lectura de resistencia (ej. al minuto), sin las lecturas adicionales de tiempo que arman el DAR/IP — no exige esos datos.</div>
               </div>
             </div>
             <div class="phase-entry-grid" id="insulationCombinationEntries"></div>
