@@ -309,6 +309,7 @@ function verdictPillClass_(verdict) {
 function estadoCertificacionPillClass_(estado) {
   if (estado === 'Certificada') return 'success';
   if (estado === 'Rechazada') return 'danger';
+  if (estado === 'Histórico') return 'neutral';
   return 'warning'; // Borrador
 }
 
@@ -2186,6 +2187,12 @@ function renderDetail() {
     certAllBtn.hidden = state.role === 'Tecnico' || !state.currentTests.some(function (x) { return (x.estado_certificacion || 'Certificada') === 'Borrador'; });
     certAllBtn.disabled = false; // renderDetail no re-crea este botón: si quedó deshabilitado por otra operación, se rehabilita aquí
   }
+  var loadHistBtn = document.getElementById('loadHistoricBtn');
+  if (loadHistBtn) loadHistBtn.hidden = state.role !== 'Administrador';
+  // Solo el Administrador ve que existen los registros Históricos (el panel anual los incluye con su fecha real).
+  var annualHint = document.getElementById('annualHint'), annualNote = document.getElementById('annualNote');
+  if (annualHint) annualHint.textContent = state.role === 'Administrador' ? 'Certificadas e históricas' : 'Solo pruebas certificadas';
+  if (annualNote) annualNote.textContent = 'Muestra, año por año, cómo va cambiando el equipo según sus pruebas de Aislamiento y Aceite dieléctrico ' + (state.role === 'Administrador' ? 'certificadas (y los registros Históricos que cargaste de informes anteriores, con su fecha real)' : 'ya certificadas') + ' — útil para ver una tendencia (por ejemplo, si la rigidez del aceite va bajando o la resistencia de aislamiento va empeorando con el tiempo).';
 
   var certifyBtn = document.getElementById('certifyElectricalBtn');
   certifyBtn.textContent = electricalOfertadasCount_() > 1 ? 'Generar PDF combinado (todas las pruebas)' : 'Generar informe (PDF)';
@@ -2253,10 +2260,11 @@ function renderDetail() {
   renderYearlyBehaviorChart_();
 
   var histBody = document.getElementById('testHistoryRows');
-  if (state.currentTests.length === 0) {
+  var testsForTable = visibleTests_().slice().sort(function (a, b) { return testDateMs_(b) - testDateMs_(a); }); // Brief v13.1: más reciente primero por la fecha REAL de la prueba
+  if (testsForTable.length === 0) {
     histBody.innerHTML = '<tr><td colspan="7" class="empty-note">Aún no hay pruebas registradas para este transformador.</td></tr>';
   } else {
-    histBody.innerHTML = state.currentTests.slice().reverse().map(function (test) {
+    histBody.innerHTML = testsForTable.map(function (test) {
       var links = [];
       if (test.report_url) links.push('<a href="' + test.report_url + '" target="_blank" rel="noopener" onclick="event.stopPropagation()">Informe</a>');
       else if (test.test_type === 'ACEITE_DIELECTRICO' && (test.estado_certificacion || 'Certificada') === 'Certificada' && state.role !== 'Tecnico') {
@@ -2268,6 +2276,13 @@ function renderDetail() {
       if (test.attachment_url) links.push('<a href="' + test.attachment_url + '" target="_blank" rel="noopener" onclick="event.stopPropagation()">Evidencia</a>');
       var estadoCert = test.estado_certificacion || 'Certificada';
       var certCell = '<span class="pill ' + estadoCertificacionPillClass_(estadoCert) + '">' + escapeHtml_(estadoCert) + '</span>';
+      if (estadoCert === 'Histórico') {
+        if (test.sin_documento_fuente) certCell += ' <span class="field-note" style="display:inline;">sin documento fuente</span>';
+        if (state.role === 'Administrador') {
+          certCell += ' <button type="button" class="pill neutral pill-btn" title="Editar registro histórico" onclick="event.stopPropagation(); handleEditHistoric_(\'' + test.id + '\')">Editar</button>' +
+            ' <button type="button" class="pill danger pill-btn" title="Borrar registro histórico" onclick="event.stopPropagation(); handleDeleteHistoric_(\'' + test.id + '\')">Borrar</button>';
+        }
+      }
       if (estadoCert === 'Borrador') {
         certCell += ' <button type="button" class="pill neutral pill-btn" title="Editar borrador" onclick="event.stopPropagation(); handleEditTestDraft_(\'' + test.id + '\')">Editar</button>';
         if (state.role !== 'Tecnico') {
@@ -2276,10 +2291,10 @@ function renderDetail() {
         }
       }
       return '<tr class="rowlink" onclick="openTestDetail_(\'' + test.id + '\')">' +
-        '<td>' + fmtDate_(test.created_at) + '</td>' +
+        '<td>' + fmtDate_(testDateOf_(test)) + '</td>' +
         '<td>' + escapeHtml_(test.test_type) + '</td>' +
         '<td>' + escapeHtml_(test.instrument_used || '—') + '</td>' +
-        '<td>' + escapeHtml_(formatTestedBy_(test)) + '</td>' +
+        '<td>' + (estadoCert === 'Histórico' ? 'Cargado por ' + escapeHtml_(test.cargado_por || '—') + (test.numero_informe_origen ? ' · informe origen N.º ' + escapeHtml_(test.numero_informe_origen) : '') : escapeHtml_(formatTestedBy_(test))) + '</td>' +
         '<td><span class="pill ' + verdictPillClass_(test.verdict) + '">' + escapeHtml_(test.test_type === 'ACEITE_DIELECTRICO' ? pcbVerdictDisplay_(test.verdict, test.calculated_results && test.calculated_results.sections && test.calculated_results.sections.pcb, true) : test.verdict) + '</span></td>' +
         '<td>' + certCell + '</td>' +
         '<td>' + (links.length ? links.join(' · ') : '—') + '</td>' +
@@ -2302,8 +2317,10 @@ function renderYearlyBehaviorChart_() {
   var container = document.getElementById('yearlyBehaviorBody');
   if (!container) return;
 
-  var relevant = state.currentTests.filter(function (t) {
-    return (t.estado_certificacion || 'Certificada') === 'Certificada' &&
+  // Brief v13.1: también entran los registros Históricos (con su fecha real; el Técnico nunca los ve).
+  var relevant = visibleTests_().filter(function (t) {
+    var est = t.estado_certificacion || 'Certificada';
+    return (est === 'Certificada' || est === 'Histórico') &&
       (t.test_type === 'AISLAMIENTO' || t.test_type === 'ACEITE_DIELECTRICO');
   });
   if (relevant.length === 0) {
@@ -2313,7 +2330,7 @@ function renderYearlyBehaviorChart_() {
 
   var byYear = {};
   relevant.forEach(function (t) {
-    var year = new Date(t.created_at).getFullYear();
+    var year = new Date(testDateMs_(t)).getFullYear();
     if (!byYear[year]) byYear[year] = [];
     byYear[year].push(t);
   });
@@ -3210,7 +3227,7 @@ function openTestDetail_(testId) {
   var test = state.currentTests.filter(function (t) { return t.id === testId; })[0];
   if (!test) return;
   document.getElementById('testDetailModalTitle').textContent =
-    (TEST_TYPE_LABELS_FRONT_[test.test_type] || test.test_type) + ' · ' + fmtDate_(test.created_at);
+    (TEST_TYPE_LABELS_FRONT_[test.test_type] || test.test_type) + ' · ' + fmtDate_(testDateOf_(test));
   document.getElementById('testDetailModalBody').innerHTML = renderTestDetailBody_(test);
   document.getElementById('testDetailModal').classList.add('open');
   document.getElementById('testDetailModalBackdrop').classList.add('open');
@@ -3235,12 +3252,13 @@ function renderTestDetailBody_(test) {
     ' &middot; Instrumento: ' + escapeHtml_(test.instrument_used || '—') + '</div>';
   var estadoCert = test.estado_certificacion || 'Certificada';
   meta += '<div class="field-note"><span class="pill ' + estadoCertificacionPillClass_(estadoCert) + '">' + escapeHtml_(estadoCert) + '</span>';
-  if (estadoCert !== 'Borrador' && test.revisado_por) {
+  if (estadoCert !== 'Borrador' && estadoCert !== 'Histórico' && test.revisado_por) {
     meta += ' &middot; Revisado por: ' + escapeHtml_(test.revisado_por) + (test.revisado_at ? ' (' + fmtDate_(test.revisado_at) + ')' : '');
   }
   meta += '</div>';
   var body;
-  if (test.test_type === 'TTR') body = renderTtrTestDetail_(test);
+  if (isHistoric_(test)) body = renderHistoricTestDetail_(test);
+  else if (test.test_type === 'TTR') body = renderTtrTestDetail_(test);
   else if (test.test_type === 'RESISTENCIA_DEVANADOS') body = renderWindingTestDetail_(test);
   else if (test.test_type === 'AISLAMIENTO') body = renderInsulationTestDetail_(test);
   else if (test.test_type === 'ACEITE_DIELECTRICO') body = renderOilTestDetail_(test);
@@ -6276,4 +6294,318 @@ function attachRippleDelegation_() {
     el.appendChild(ripple);
     ripple.addEventListener('animationend', function () { ripple.remove(); });
   });
+}
+
+// ---------------------------------------------------------------
+// Brief v13.1 — «Cargar prueba anterior» (estado «Histórico»).
+// Solo el Administrador la ve y la usa (el servidor también lo exige). Un Histórico NUNCA pasa por certificar, no genera PDF ni consume N.º de
+// informe: son datos de pruebas que la propia empresa hizo en años anteriores, cargados a mano con su FECHA REAL (`fecha_prueba`). Se validan con los
+// mismos motores que los formularios (el servidor calcula error %, desbalance %, DAR, IP) pero sin veredicto: el resultado que se muestra es «Histórico».
+// ---------------------------------------------------------------
+var HIST_TYPES_ = [['TTR', 'TTR'], ['RESISTENCIA_DEVANADOS', 'Resistencia de devanados'], ['AISLAMIENTO', 'Resistencia de aislamiento'], ['ACEITE_DIELECTRICO', 'Aceite dieléctrico']];
+var HIST_COMBOS_ = ['AT-BT', 'AT-Tierra', 'BT-Tierra'];
+var HIST_OIL_COLORS_ = ['0.5', '1.0', '1.5', '2.0', '2.5', '3.0', '3.5', '4.0', '4.5', '5.0', '5.5', '6.0', '6.5', '7.0', '7.5', '8.0'];
+var HIST_AROCLORES_ = ['aroclor_1016', 'aroclor_1221', 'aroclor_1232', 'aroclor_1242', 'aroclor_1248', 'aroclor_1254', 'aroclor_1260'];
+var histEditingId_ = null;
+var histSaving_ = false;
+
+function isHistoric_(t) { return !!t && (t.estado_certificacion || '') === 'Histórico'; }
+/** Fecha con la que se muestra y se agrupa una prueba: la fecha REAL de un Histórico; para las demás, la de registro. */
+function testDateOf_(t) { return (t && t.fecha_prueba) ? t.fecha_prueba : (t && t.created_at); }
+function testDateMs_(t) {
+  var d = testDateOf_(t);
+  if (typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d)) return new Date(d + 'T12:00:00').getTime();
+  var ms = new Date(d).getTime();
+  return isNaN(ms) ? 0 : ms;
+}
+/** Pruebas que el usuario actual puede ver: el Técnico nunca ve los Históricos (el servidor tampoco los manda; esto cubre la caché del navegador). */
+function visibleTests_() {
+  return (state.currentTests || []).filter(function (t) { return !(state.role === 'Tecnico' && isHistoric_(t)); });
+}
+
+function hfEsc_(v) { return escapeHtml_(v == null ? '' : String(v)); }
+function hfField_(id, label, value, extra) {
+  return '<div class="field"><label for="' + id + '">' + label + '</label><input id="' + id + '" class="mono" type="text" inputmode="decimal" autocomplete="off" value="' + hfEsc_(value) + '"' + (extra || '') + '></div>';
+}
+function hfSelect_(id, label, options, value) {
+  return '<div class="field"><label for="' + id + '">' + label + '</label><select id="' + id + '">' + options.map(function (o) {
+    var v = Array.isArray(o) ? o[0] : o, l = Array.isArray(o) ? o[1] : o;
+    return '<option value="' + hfEsc_(v) + '"' + (String(v) === String(value == null ? '' : value) ? ' selected' : '') + '>' + hfEsc_(l) + '</option>';
+  }).join('') + '</select></div>';
+}
+function hfRow_(cols) { return '<div style="display:grid; grid-template-columns:repeat(' + cols.length + ', minmax(0, 1fr)); gap:10px;">' + cols.join('') + '</div>'; }
+function hfNum_(id) { var el = document.getElementById(id); return el && String(el.value).trim() !== '' ? parseDecimal_(el.value) : null; }
+function hfVal_(id) { var el = document.getElementById(id); return el ? el.value : ''; }
+function hfTapOptions_() {
+  var t = state.currentTransformer || {}, cfg = t.tap_config || {};
+  var positions = (cfg.positions || []).map(function (p) { return p.position; });
+  if (!positions.length) positions = [1];
+  var nominal = Number(t.posicion_tap_nominal) || cfg.neutralPosition || positions[0];
+  return { positions: positions, nominal: nominal };
+}
+function hfPhaseLabels_(keys) { return keys.length === 1 ? ['Valor'] : ['U', 'V', 'W']; }
+
+function openHistoricModal_(editId) {
+  if (state.role !== 'Administrador') return;
+  var test = editId ? (state.currentTests || []).filter(function (t) { return t.id === editId; })[0] : null;
+  histEditingId_ = test ? test.id : null;
+  var t = state.currentTransformer || {};
+  document.getElementById('histModalTitle').textContent = test ? 'Editar prueba anterior (Histórico)' : 'Cargar prueba anterior';
+  var minYear = Number(t.manufacture_year) || 1950;
+  var today = new Date(); var todayIso = today.getFullYear() + '-' + String(today.getMonth() + 1).padStart(2, '0') + '-' + String(today.getDate()).padStart(2, '0');
+  var typeOptions = HIST_TYPES_.map(function (o) { return '<option value="' + o[0] + '"' + (test && test.test_type === o[0] ? ' selected' : '') + '>' + o[1] + '</option>'; }).join('');
+  document.getElementById('histCommon').innerHTML =
+    '<div class="field"><label for="hfType">Tipo de prueba</label><select id="hfType"' + (test ? ' disabled' : '') + ' onchange="renderHistoricFields_(this.value, null)">' + typeOptions + '</select></div>' +
+    hfRow_([
+      '<div class="field"><label for="hfDate">Fecha real de la prueba (obligatoria)</label><input id="hfDate" type="date" min="' + minYear + '-01-01" max="' + todayIso + '" value="' + hfEsc_(test ? test.fecha_prueba : '') + '"></div>',
+      '<div class="field"><label for="hfNumero">N.º del informe original (opcional)</label><input id="hfNumero" maxlength="60" autocomplete="off" value="' + hfEsc_(test ? test.numero_informe_origen : '') + '"></div>'
+    ]) +
+    '<div class="field"><label for="hfInstrument">Instrumento (opcional)</label><input id="hfInstrument" maxlength="120" autocomplete="off" value="' + hfEsc_(test ? test.instrument_used : '') + '"></div>';
+  document.getElementById('histFileNote').textContent = test && test.attachment_url ? 'Ya tiene documento fuente. Si adjuntas otro, lo reemplaza.' : 'Documento fuente (PDF o foto, opcional). Sin él, el registro queda marcado «sin documento fuente».';
+  document.getElementById('hfFile').value = '';
+  renderHistoricFields_(test ? test.test_type : 'TTR', test ? test.raw_readings : null);
+  setStatus_(document.getElementById('histStatus'), '', false);
+  document.getElementById('histModal').classList.add('open');
+  document.getElementById('histModalBackdrop').classList.add('open');
+}
+
+function closeHistoricModal_() {
+  document.getElementById('histModal').classList.remove('open');
+  document.getElementById('histModalBackdrop').classList.remove('open');
+  histEditingId_ = null;
+}
+
+function renderHistoricFields_(type, raw) {
+  var box = document.getElementById('histFields');
+  var html = '';
+  var tapInfo = hfTapOptions_();
+  function tapSelect_(id, selected) {
+    return hfSelect_(id, 'TAP (por defecto el nominal)', tapInfo.positions.map(function (p) { return [p, 'TAP ' + p + (p === tapInfo.nominal ? ' (nominal)' : '')]; }), selected != null ? selected : tapInfo.nominal);
+  }
+  if (type === 'TTR') {
+    var keys = getPhaseKeys(), labels = hfPhaseLabels_(keys);
+    var tap = tapInfo.nominal, vals = {};
+    if (raw && raw.measurements) { tap = Number(Object.keys(raw.measurements)[0]); vals = raw.measurements[String(tap)] || {}; }
+    html += tapSelect_('hf_ttr_tap', tap) + '<div class="field-note">Relación medida en ese TAP (adimensional). El error % lo calcula la aplicación.</div>' +
+      hfRow_(keys.map(function (k, i) { return hfField_('hf_ttr_' + i, 'Relación medida ' + labels[i], vals[k] ? vals[k].measuredRatio : ''); }));
+  } else if (type === 'RESISTENCIA_DEVANADOS') {
+    var atKeys = getPhaseKeys().map(function (k) { return TTR_TO_WR_PHASE_MAP[k] || k; }), btKeys = getSecondaryPhaseKeys_();
+    var atL = hfPhaseLabels_(atKeys), btL = hfPhaseLabels_(btKeys);
+    var m0 = raw && raw.measurements && raw.measurements[0] ? raw.measurements[0] : null, sec = raw && raw.secondary ? raw.secondary : null;
+    html += '<div class="field-note">Resistencias en ohmios (Ω). Digita el lado AT, el BT o ambos; cada lado con su temperatura de devanado.</div>' +
+      tapSelect_('hf_wr_tap', m0 ? m0.tapPosition : null) +
+      '<strong>Alta tensión (AT)</strong>' +
+      hfRow_([hfField_('hf_wr_at_temp', 'Temp. devanado (°C)', m0 ? m0.windingTemperatureC : '')].concat(atKeys.map(function (k, i) { return hfField_('hf_wr_at_' + i, atL[i] + ' (Ω)', m0 && m0.phases[k] ? m0.phases[k].resistanceOhm : ''); }))) +
+      '<strong>Baja tensión (BT)</strong>' +
+      hfRow_([hfField_('hf_wr_bt_temp', 'Temp. devanado (°C)', sec ? sec.windingTemperatureC : '')].concat(btKeys.map(function (k, i) { return hfField_('hf_wr_bt_' + i, btL[i] + ' (Ω)', sec && sec.phases[k] ? sec.phases[k].resistanceOhm : ''); })));
+  } else if (type === 'AISLAMIENTO') {
+    var ms = raw && raw.measurements ? raw.measurements : {};
+    html += '<div class="field-note">Método completo: R a 30 s, 60 s y 10 min en MΩ. El DAR y el IP los calcula la aplicación.</div>' +
+      hfRow_([hfField_('hf_ai_v', 'Tensión de prueba (V)', raw ? raw.tension_prueba_v : 1000), hfField_('hf_ai_temp', 'Temp. devanado (°C)', raw ? raw.windingTemperatureC : '')]);
+    HIST_COMBOS_.forEach(function (c, ci) {
+      var m = ms[c] || {};
+      html += '<strong>' + c + '</strong>' + hfRow_([hfField_('hf_ai_' + ci + '_0', 'R 30 s (MΩ)', m.r30sMegaohm), hfField_('hf_ai_' + ci + '_1', 'R 60 s (MΩ)', m.r60sMegaohm), hfField_('hf_ai_' + ci + '_2', 'R 10 min (MΩ)', m.r10minMegaohm)]);
+    });
+  } else {
+    var o = raw || {};
+    var pcbOn = raw ? !!o.pcb_realizado : false, fqOn = raw ? !!o.fisicoquimico_realizado : true;
+    html += '<label class="check-line"><input type="checkbox" id="hf_oil_fq"' + (fqOn ? ' checked' : '') + '> Fisicoquímico</label>' +
+      hfRow_([hfField_('hf_oil_agua', 'Agua (ppm)', o.agua_ppm), hfField_('hf_oil_rigidez', 'Rigidez dieléctrica (kV)', o.rigidez_dielectrica_kv)]) +
+      hfSelect_('hf_oil_rigidez_m', 'Rigidez — método y separación de electrodos', [['', '— sin registrar —'], ['D877', 'ASTM D877'], ['D1816_1MM', 'ASTM D1816 · 1 mm'], ['D1816_2MM', 'ASTM D1816 · 2 mm']], o.rigidez_metodo || '') +
+      hfRow_([hfField_('hf_oil_tension', 'Tensión interfacial (dinas/cm)', o.tension_interfacial_dinas_cm), hfField_('hf_oil_acidez', 'Número ácido (mg KOH/g)', o.numero_acido_mg_koh_g), hfField_('hf_oil_densidad', 'Densidad relativa', o.densidad_relativa)]) +
+      hfRow_([hfSelect_('hf_oil_color', 'Color ASTM', [['', '—']].concat(HIST_OIL_COLORS_), o.color_astm || ''),
+        hfSelect_('hf_oil_examen', 'Aspecto (examen visual)', [['', '— sin observar —'], 'Claro, sin partículas', 'Con partículas en suspensión', 'Con sedimentos', 'Turbio'], o.examen_visual || '')]) +
+      '<label class="check-line"><input type="checkbox" id="hf_oil_pcb"' + (pcbOn ? ' checked' : '') + ' onchange="histToggleOilPcb_()"> PCB</label>' +
+      '<div id="hf_oil_pcb_box"' + (pcbOn ? '' : ' hidden') + ' style="display:' + (pcbOn ? 'flex' : 'none') + '; flex-direction:column; gap:10px;">' +
+      hfSelect_('hf_oil_pcb_m', 'Método de análisis (obligatorio)', [['', 'Seleccione el método…']].concat(OIL_PCB_METODOS_), OIL_PCB_METODOS_.indexOf(o.pcb_metodo) !== -1 ? o.pcb_metodo : '') +
+      hfRow_([hfSelect_('hf_oil_pcb_res', 'Resultado', [['no', 'Cuantificado'], ['si', 'No cuantificado (< límite)']], o.pcb_menor_que ? 'si' : 'no'), hfField_('hf_oil_pcb_lim', 'Límite de cuantificación (< mg/kg)', o.pcb_limite_cuantificacion)]) +
+      hfRow_(HIST_AROCLORES_.slice(0, 4).map(function (k) { return hfField_('hf_oil_' + k, k.replace('aroclor_', 'Aroclor ') + ' (ppm)', o[k]); })) +
+      hfRow_(HIST_AROCLORES_.slice(4).map(function (k) { return hfField_('hf_oil_' + k, k.replace('aroclor_', 'Aroclor ') + ' (ppm)', o[k]); })) +
+      '</div>';
+  }
+  box.innerHTML = html;
+}
+
+function histToggleOilPcb_() {
+  var on = document.getElementById('hf_oil_pcb').checked;
+  var b = document.getElementById('hf_oil_pcb_box');
+  b.hidden = !on; b.style.display = on ? 'flex' : 'none';
+}
+
+/** Arma las lecturas del servidor desde el formulario; devuelve {readings} o {error}. Lecturas > 0, sin ceros sembrados. */
+function histBuildReadings_(type) {
+  function need(id, what) { var v = hfNum_(id); return (v === null || isNaN(v) || v <= 0) ? null : v; }
+  if (type === 'TTR') {
+    var keys = getPhaseKeys(), labels = hfPhaseLabels_(keys), ph = {};
+    for (var i = 0; i < keys.length; i++) {
+      var v = need('hf_ttr_' + i);
+      if (v === null) return { error: 'Digite la relación medida de todas las fases (mayor que 0): falta ' + labels[i] };
+      ph[keys[i]] = { measuredRatio: v, excitationCurrentMa: null, phaseDeviationDeg: null, nota: null, valorAnterior: null };
+    }
+    var meas = {}; meas[String(hfVal_('hf_ttr_tap'))] = ph;
+    return { readings: { testVoltageV: null, measurements: meas } };
+  }
+  if (type === 'RESISTENCIA_DEVANADOS') {
+    var atKeys = getPhaseKeys().map(function (k) { return TTR_TO_WR_PHASE_MAP[k] || k; }), btKeys = getSecondaryPhaseKeys_();
+    function side(prefix, ks, label) {
+      var any = [prefix + '_temp'].concat(ks.map(function (k, i) { return prefix + '_' + i; })).some(function (id) { return String(hfVal_(id)).trim() !== ''; });
+      if (!any) return { skip: true };
+      var temp = hfNum_(prefix + '_temp');
+      if (temp === null || isNaN(temp)) return { error: label + ': falta la temperatura del devanado' };
+      var phases = {};
+      for (var i = 0; i < ks.length; i++) {
+        var v = need(prefix + '_' + i);
+        if (v === null) return { error: label + ': digite las resistencias de todas las fases (mayores que 0)' };
+        phases[ks[i]] = { resistanceOhm: v, repetida: false, nota: '', valorAnterior: null };
+      }
+      return { temp: temp, phases: phases };
+    }
+    var at = side('hf_wr_at', atKeys, 'AT'), bt = side('hf_wr_bt', btKeys, 'BT');
+    if (at.error) return { error: at.error };
+    if (bt.error) return { error: bt.error };
+    if (at.skip && bt.skip) return { error: 'Digite al menos un lado (AT o BT)' };
+    return { readings: {
+      measurements: at.skip ? [] : [{ tapPosition: Number(hfVal_('hf_wr_tap')), windingTemperatureC: at.temp, phases: at.phases }],
+      secondary: bt.skip ? null : { windingTemperatureC: bt.temp, phases: bt.phases }
+    } };
+  }
+  if (type === 'AISLAMIENTO') {
+    var volt = need('hf_ai_v');
+    if (volt === null) return { error: 'Digite la tensión de prueba (V)' };
+    var temp = hfNum_('hf_ai_temp');
+    if (temp === null || isNaN(temp)) return { error: 'Digite la temperatura del devanado (°C)' };
+    var ms = {};
+    for (var ci = 0; ci < HIST_COMBOS_.length; ci++) {
+      var r30 = need('hf_ai_' + ci + '_0'), r60 = need('hf_ai_' + ci + '_1'), r10 = need('hf_ai_' + ci + '_2');
+      if (r30 === null || r60 === null || r10 === null) return { error: HIST_COMBOS_[ci] + ': digite R 30 s, R 60 s y R 10 min (mayores que 0)' };
+      ms[HIST_COMBOS_[ci]] = { r30sMegaohm: r30, r60sMegaohm: r60, r10minMegaohm: r10, nota: null, valorAnterior: null };
+    }
+    return { readings: { metodo: 'completo', tension_prueba_v: volt, windingTemperatureC: temp, measurements: ms } };
+  }
+  // Aceite (Fisicoquímico y/o PCB; el servidor aplica oilValidateReadings_: método de PCB obligatorio, etc.)
+  var fq = document.getElementById('hf_oil_fq').checked, pcb = document.getElementById('hf_oil_pcb').checked;
+  if (!fq && !pcb) return { error: 'Activa Fisicoquímico y/o PCB' };
+  function opt(id) { var v = hfNum_(id); return (v === null || isNaN(v)) ? null : v; }
+  var r = { fisicoquimico_realizado: fq, dga_realizado: false, pcb_realizado: pcb, sample_taken_by: null, sample_date: hfVal_('hfDate') || null,
+    temperatura_aceite_c: null, humedad_relativa_pct: null, temperatura_laboratorio_c: null };
+  var fqKeys = { agua_ppm: 'hf_oil_agua', rigidez_dielectrica_kv: 'hf_oil_rigidez', tension_interfacial_dinas_cm: 'hf_oil_tension', numero_acido_mg_koh_g: 'hf_oil_acidez', densidad_relativa: 'hf_oil_densidad' };
+  Object.keys(fqKeys).forEach(function (k) {
+    var v = fq ? opt(fqKeys[k]) : null;
+    r[k] = v;
+  });
+  for (var kk in fqKeys) { if (r[kk] !== null && r[kk] <= 0) return { error: 'Los valores del fisicoquímico deben ser mayores que 0' }; }
+  r.color_astm = fq ? (hfVal_('hf_oil_color') || null) : null;
+  r.examen_visual = fq ? (hfVal_('hf_oil_examen') || null) : null;
+  r.rigidez_metodo = fq ? (hfVal_('hf_oil_rigidez_m') || null) : null;
+  OIL_DGA_GASES.forEach(function (g) { r[g.key] = null; });
+  r.pcb_metodo = pcb ? (hfVal_('hf_oil_pcb_m') || null) : null;
+  r.pcb_incertidumbre_valor = null; r.pcb_incertidumbre_unidad = null;
+  r.pcb_menor_que = pcb ? hfVal_('hf_oil_pcb_res') === 'si' : false;
+  r.pcb_limite_cuantificacion = pcb && r.pcb_menor_que ? opt('hf_oil_pcb_lim') : null;
+  HIST_AROCLORES_.forEach(function (k) { r[k] = pcb && !r.pcb_menor_que ? opt('hf_oil_' + k) : null; });
+  return { readings: r };
+}
+
+function submitHistoric_(ev, confirmDup) {
+  if (ev && ev.preventDefault) ev.preventDefault();
+  if (histSaving_) return;
+  var status = document.getElementById('histStatus');
+  var editing = histEditingId_ ? (state.currentTests || []).filter(function (t) { return t.id === histEditingId_; })[0] : null;
+  var type = editing ? editing.test_type : hfVal_('hfType');
+  var fecha = hfVal_('hfDate');
+  if (!fecha) { setStatus_(status, 'La fecha real de la prueba es obligatoria', false, true); return; }
+  var built = histBuildReadings_(type);
+  if (built.error) { setStatus_(status, built.error, false, true); return; }
+  var body = {
+    fecha_prueba: fecha, numero_informe_origen: hfVal_('hfNumero').trim(), instrument_used: hfVal_('hfInstrument').trim(), readings: built.readings
+  };
+  if (confirmDup) body.confirm_duplicado = true;
+  if (editing) body.id = editing.id; else { body.transformer_id = state.currentTransformerId; body.test_type = type; }
+  histSaving_ = true;
+  var btn = document.getElementById('histSubmit'); btn.disabled = true;
+  setStatus_(status, 'Guardando…', false);
+  readFileAsBase64_(document.getElementById('hfFile'))
+    .then(function (ev2) {
+      if (ev2) { body.file_base64 = ev2.base64; body.file_mime_type = ev2.mimeType; }
+      return callApi(editing ? 'updateHistoricalTest' : 'createHistoricalTest', 'POST', body, 0, { noRetry: true });
+    })
+    .then(function () {
+      return callApi('listTests', 'GET', { transformer_id: state.currentTransformerId }).then(function (tests) {
+        state.currentTests = tests || [];
+        saveDraft_('mya_cache_tests_' + state.currentTransformerId, state.currentTests);
+        renderDetail();
+      });
+    })
+    .then(function () {
+      showToast_(editing ? 'Registro histórico actualizado' : 'Prueba histórica cargada', 'success');
+      closeHistoricModal_();
+    })
+    .catch(function (err) {
+      if (err && err.status === 409 && !confirmDup) {
+        return appConfirm_((err.message || 'Ya existe un registro igual.') + '\n\n¿Guardar de todos modos?', 'Guardar igual').then(function (ok) {
+          histSaving_ = false; btn.disabled = false;
+          if (ok) submitHistoric_(null, true); else setStatus_(status, 'No se guardó: ya existe un registro Histórico del mismo tipo y fecha.', false, true);
+        });
+      }
+      setStatus_(status, (err && err.message) || 'No se pudo guardar el registro', false, true);
+    })
+    .then(function () { histSaving_ = false; btn.disabled = false; });
+}
+
+function handleEditHistoric_(id) { openHistoricModal_(id); }
+
+function handleDeleteHistoric_(id) {
+  if (state.role !== 'Administrador') return;
+  appConfirm_('¿Borrar este registro Histórico? No se puede deshacer. (Si tenía documento fuente, el archivo queda en «Documentos Generales».)', 'Borrar').then(function (ok) {
+    if (!ok) return;
+    callApi('deleteHistoricalTest', 'POST', { id: id }, 0, { noRetry: true })
+      .then(function () { return callApi('listTests', 'GET', { transformer_id: state.currentTransformerId }); })
+      .then(function (tests) {
+        state.currentTests = tests || [];
+        saveDraft_('mya_cache_tests_' + state.currentTransformerId, state.currentTests);
+        renderDetail();
+        showToast_('Registro histórico borrado', 'success');
+      })
+      .catch(function (err) { appAlert_((err && err.message) || 'No se pudo borrar el registro'); });
+  });
+}
+
+/** Detalle de un Histórico: valores digitados y cifras derivadas, SIN veredicto ni estados por fila. */
+function renderHistoricTestDetail_(test) {
+  var raw = test.raw_readings || {}, calc = test.calculated_results || {};
+  function tbl(head, rows) {
+    return '<div class="table-wrap"><table><thead><tr>' + head.map(function (h) { return '<th>' + h + '</th>'; }).join('') + '</tr></thead><tbody>' +
+      rows.map(function (r) { return '<tr>' + r.map(function (c) { return '<td class="mono">' + escapeHtml_(c == null ? '—' : String(c)) + '</td>'; }).join('') + '</tr>'; }).join('') + '</tbody></table></div>';
+  }
+  var f2 = function (v) { return (typeof v === 'number' && !isNaN(v)) ? v.toFixed(2) : '—'; };
+  var html = '<div class="field-note">Fecha real de la prueba: <strong>' + fmtDate_(test.fecha_prueba) + '</strong>' + (test.numero_informe_origen ? ' &middot; Informe original N.º ' + escapeHtml_(test.numero_informe_origen) : '') +
+    ' &middot; Cargado por ' + escapeHtml_(test.cargado_por || '—') + (test.cargado_el ? ' el ' + fmtDate_(test.cargado_el) : '') +
+    (test.attachment_url ? ' &middot; <a href="' + test.attachment_url + '" target="_blank" rel="noopener">Documento fuente</a>' : ' &middot; <strong>sin documento fuente</strong>') + '</div>' +
+    '<div class="field-note">Registro Histórico: no está certificado ni evaluado por la aplicación (sin veredicto).</div>';
+  if (test.test_type === 'TTR') {
+    var rows = [];
+    Object.keys(calc.taps || {}).forEach(function (tp) { Object.keys(calc.taps[tp].phases || {}).forEach(function (k) { var p = calc.taps[tp].phases[k]; rows.push(['TAP ' + tp, k, f2(p.appliedTheoreticalRatio), p.measuredRatio, f2(p.errorPercent) + ' %']); }); });
+    html += tbl(['TAP', 'Fase', 'Relación teórica', 'Relación medida', 'Error'], rows);
+  } else if (test.test_type === 'RESISTENCIA_DEVANADOS') {
+    var wrows = [];
+    (calc.taps || []).forEach(function (tp) { Object.keys(tp.phases || {}).forEach(function (k) { var p = tp.phases[k]; wrows.push(['AT · TAP ' + tp.tapPosition, k, p.resistanceOhm, tp.windingTemperatureC != null ? tp.windingTemperatureC : '—', f2(p.deviationFromAvgPercent) + ' %']); }); });
+    if (calc.secondary) Object.keys(calc.secondary.phases || {}).forEach(function (k) { var p = calc.secondary.phases[k]; wrows.push(['BT', k, p.resistanceOhm, calc.secondary.windingTemperatureC != null ? calc.secondary.windingTemperatureC : '—', f2(p.deviationFromAvgPercent) + ' %']); });
+    html += tbl(['Devanado', 'Fase', 'Resistencia (Ω)', 'Temp. (°C)', 'Desviación'], wrows);
+  } else if (test.test_type === 'AISLAMIENTO') {
+    var arows = HIST_COMBOS_.map(function (c) { var m = (raw.measurements || {})[c] || {}, d = (calc.measurements || {})[c] || {}; return [c, m.r30sMegaohm, m.r60sMegaohm, m.r10minMegaohm, f2(d.dar), f2(d.ip)]; });
+    html += '<div class="field-note">Tensión de prueba: ' + escapeHtml_(String(raw.tension_prueba_v || '—')) + ' V &middot; Temperatura: ' + escapeHtml_(String(raw.windingTemperatureC != null ? raw.windingTemperatureC : '—')) + ' °C</div>' +
+      tbl(['Combinación', 'R 30 s (MΩ)', 'R 60 s (MΩ)', 'R 10 min (MΩ)', 'DAR', 'IP'], arows);
+  } else {
+    var orows = [];
+    if (raw.fisicoquimico_realizado) {
+      [['Agua (ppm)', raw.agua_ppm], ['Rigidez dieléctrica (kV)', raw.rigidez_dielectrica_kv], ['Método de rigidez', raw.rigidez_metodo], ['Tensión interfacial (dinas/cm)', raw.tension_interfacial_dinas_cm],
+        ['Número ácido (mg KOH/g)', raw.numero_acido_mg_koh_g], ['Densidad relativa', raw.densidad_relativa], ['Color ASTM', raw.color_astm], ['Aspecto', raw.examen_visual]].forEach(function (p) { if (p[1] != null && p[1] !== '') orows.push(p); });
+    }
+    if (raw.pcb_realizado) {
+      orows.push(['PCB — método', raw.pcb_metodo]);
+      orows.push(['PCB — resultado', raw.pcb_menor_que ? 'No cuantificado (< ' + raw.pcb_limite_cuantificacion + ' mg/kg)' : (calc.sections && calc.sections.pcb ? calc.sections.pcb.totalPcbPpm + ' ppm' : '—')]);
+    }
+    html += tbl(['Ensayo', 'Valor'], orows);
+  }
+  return html;
 }

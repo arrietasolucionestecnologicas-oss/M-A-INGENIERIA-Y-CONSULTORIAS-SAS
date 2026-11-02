@@ -327,6 +327,23 @@
       </form>
     </div>
 
+    <!-- Brief v13.1: cargar una prueba de años anteriores (estado Histórico). Solo Administrador. -->
+    <div class="modal-backdrop" id="histModalBackdrop"></div>
+    <div class="modal modal-wide" id="histModal" role="dialog" aria-modal="true" aria-labelledby="histModalTitle" style="max-height:92vh; overflow-y:auto;">
+      <div class="modal-head">
+        <h3 id="histModalTitle">Cargar prueba anterior</h3>
+        <button type="button" class="modal-close" onclick="closeHistoricModal_()" aria-label="Cerrar">&times;</button>
+      </div>
+      <form class="modal-body" id="histForm" onsubmit="submitHistoric_(event)">
+        <div class="field-note">Prueba que la empresa hizo en años anteriores. Queda como <strong>Hist&oacute;rico</strong>: no se certifica, no genera PDF ni N.&ordm; de informe y no cuenta en los botones de informe. Alimenta el Historial con su fecha real.</div>
+        <div id="histCommon" style="display:flex; flex-direction:column; gap:12px;"></div>
+        <div id="histFields" style="display:flex; flex-direction:column; gap:12px;"></div>
+        <div class="field"><label for="hfFile">Documento original (opcional)</label><input id="hfFile" type="file" accept="application/pdf,image/*"><div class="field-note" id="histFileNote"></div></div>
+        <button class="btn primary" type="submit" id="histSubmit" style="width:100%;">Guardar registro hist&oacute;rico</button>
+        <span class="status-line" id="histStatus" hidden></span>
+      </form>
+    </div>
+
     <!-- Modal de regeneración del informe eléctrico (P1): acción explícita con motivo obligatorio -->
     <div class="modal-backdrop" id="regenerateReportModalBackdrop"></div>
     <div class="modal" id="regenerateReportModal" role="dialog" aria-modal="true" aria-labelledby="regenerateReportModalTitle">
@@ -537,6 +554,7 @@
             <button class="btn" onclick="showView('insulation-form')">Resistencia de aislamiento</button>
             <button class="btn primary" onclick="showView('ttr-form')">Registrar lectura TTR</button>
             <button class="btn" id="generateHistoryReportBtn" onclick="handleGenerateYearlyHistoryReport_()">Generar informe de historial</button>
+            <button class="btn" id="loadHistoricBtn" hidden onclick="openHistoricModal_()">Cargar prueba anterior</button>
           </div>
         </div>
         <div class="status-line op-status" data-extra-class="op-status" id="certifyElectricalStatus" hidden></div>
@@ -551,8 +569,8 @@
         </div>
 
         <div class="panel" id="yearlyBehaviorPanel">
-          <div class="panel-head"><h2>Comportamiento anual del equipo</h2><span class="hint">Solo pruebas certificadas</span></div>
-          <p class="field-note" style="padding:0 18px 12px;">Muestra, año por año, cómo va cambiando el equipo según sus pruebas de Aislamiento y Aceite dieléctrico ya certificadas — útil para ver una tendencia (por ejemplo, si la rigidez del aceite va bajando o la resistencia de aislamiento va empeorando con el tiempo).</p>
+          <div class="panel-head"><h2>Comportamiento anual del equipo</h2><span class="hint" id="annualHint">Solo pruebas certificadas</span></div>
+          <p class="field-note" id="annualNote" style="padding:0 18px 12px;">Muestra, año por año, cómo va cambiando el equipo según sus pruebas de Aislamiento y Aceite dieléctrico ya certificadas — útil para ver una tendencia (por ejemplo, si la rigidez del aceite va bajando o la resistencia de aislamiento va empeorando con el tiempo).</p>
           <div id="yearlyBehaviorBody" style="padding: 0 18px 18px;"></div>
         </div>
 
