@@ -22,6 +22,8 @@ const APP_ID = "MYA_PRUEBAS";
 const TOLERANCE_PERCENT = 0.5;
 const UNBALANCE_THRESHOLD = 5.0;
 const UNBALANCE_OBSERVE_THRESHOLD = 2.0;
+/** H-007 (auditoría 2026-12-05): redondea a 9 decimales SOLO para comparar contra un límite (espejo de cmpPercent_ en Código.gs). */
+function cmpPercent_(x) { return Math.round(x * 1e9) / 1e9; }
 
 /** Debe reflejar exactamente VECTOR_GROUP_MULTIPLIERS en Código.gs (calculateTtr_) —
  *  es la vista previa local del mismo cálculo que hace el backend al guardar. Si
@@ -96,6 +98,30 @@ var state = {
 };
 
 /** "12,5" -> 12.5. parseFloat NUNCA debe usarse directo sobre un input de usuario: se detiene en la coma y trunca el valor sin avisar. */
+/** Valor en pesos escrito a la colombiana: acepta «12500000», «12.500.000», «12,500,000», «$ 12.500.000» o «1.250.000,50».
+ *  Devuelve NaN si no es un número válido (el llamador debe avisar; nunca se guarda un valor adivinado). */
+function parseMoneyCOP_(value) {
+  if (value === null || value === undefined) return NaN;
+  var s = String(value).trim().replace(/[$\s]/g, '');
+  if (s === '') return NaN;
+  if (!/^[0-9.,]+$/.test(s)) return NaN;
+  var lastDot = s.lastIndexOf('.'), lastComma = s.lastIndexOf(',');
+  if (lastDot >= 0 && lastComma >= 0) {
+    // el último separador es el decimal; el otro es de miles
+    var dec = lastDot > lastComma ? '.' : ',';
+    var thou = dec === '.' ? ',' : '.';
+    s = s.split(thou).join('').replace(dec, '.');
+  } else if (lastDot >= 0 || lastComma >= 0) {
+    var sep = lastDot >= 0 ? '.' : ',';
+    var parts = s.split(sep);
+    var tail3 = parts.slice(1).every(function (p) { return /^\d{3}$/.test(p); });
+    var grupos = /^\d{1,3}$/.test(parts[0]) && tail3; // «12.500.000» / «1.234»: separador de miles
+    if (parts.length > 2 && !grupos) return NaN;       // «12..5», «1.234.56»: ambiguo, no se adivina
+    s = grupos ? parts.join('') : parts.join('.');
+  }
+  return /^\d+(\.\d+)?$/.test(s) ? parseFloat(s) : NaN;
+}
+
 function parseDecimal_(value) {
   if (value === null || value === undefined) return NaN;
   return parseFloat(String(value).trim().replace(',', '.'));
@@ -327,6 +353,13 @@ function setStatus_(el, message, ok, isError) {
 
 /** Aviso no bloqueante (patrón local-first): informa el resultado de un guardado
  *  en segundo plano sin interrumpir al técnico. Se retira solo, sin botón de cerrar. */
+/** H-003: texto del aviso cuando la serie ya existe en el mismo cliente/proyecto: dice que NO se creó otro equipo e identifica el existente. */
+function duplicateSerialMessage_(existing) {
+  var e = existing || {};
+  var det = [e.phase_type === 'MONOFASICO' ? 'Monofásico' : (e.phase_type === 'TRIFASICO' ? 'Trifásico' : ''), e.rated_power_kva ? e.rated_power_kva + ' kVA' : '', e.vector_group || ''].filter(Boolean).join(' · ');
+  return 'La serie "' + (e.serial_number || '') + '" ya estaba registrada en este cliente' + (det ? ' (' + det + ')' : '') + '. No se creó un equipo nuevo: te abrimos el equipo que ya existe.';
+}
+
 function showToast_(message, type, duration) {
   var stack = document.getElementById('toastStack');
   if (!stack) {
@@ -414,6 +447,45 @@ function appConfirm_(message, okLabel) {
     document.body.appendChild(backdrop);
     document.body.appendChild(box);
     box.querySelector('[data-act="yes"]').focus();
+  });
+}
+
+/** Cuadro DENTRO de la página que pide un texto obligatorio (motivo). Promise<string|null>: null si cancela. Valida en el cliente solo
+ *  como ayuda (≥10 letras/números); la validación que cuenta es la del backend. */
+function appPrompt_(message, okLabel, placeholder) {
+  return new Promise(function (resolve) {
+    var backdrop = document.createElement('div');
+    backdrop.className = 'modal-backdrop open';
+    var box = document.createElement('div');
+    box.className = 'modal open';
+    box.setAttribute('role', 'dialog');
+    box.setAttribute('aria-modal', 'true');
+    box.innerHTML = '<div class="modal-body"><p style="margin:0; white-space:pre-line; line-height:1.45;"></p>' +
+      '<textarea data-field="motivo" rows="3" maxlength="300" style="width:100%; box-sizing:border-box;" autocomplete="off"></textarea>' +
+      '<span class="status-line" data-field="err" hidden></span>' +
+      '<div style="display:flex; gap:8px; justify-content:flex-end; flex-wrap:wrap;">' +
+      '<button type="button" class="btn" data-act="no">Cancelar</button>' +
+      '<button type="button" class="btn primary" data-act="yes"></button></div></div>';
+    box.querySelector('p').textContent = message;
+    box.querySelector('textarea').placeholder = placeholder || 'Escriba el motivo';
+    box.querySelector('[data-act="yes"]').textContent = okLabel || 'Aceptar';
+    var err = box.querySelector('[data-field="err"]');
+    function done(value) { backdrop.remove(); box.remove(); resolve(value); }
+    box.addEventListener('click', function (ev) {
+      var act = ev.target && ev.target.getAttribute && ev.target.getAttribute('data-act');
+      if (!act) return;
+      if (act === 'no') { done(null); return; }
+      var text = box.querySelector('textarea').value.trim();
+      if (text.replace(/[^A-Za-z0-9ÁÉÍÓÚÜÑáéíóúüñ]/g, '').length < 10) {
+        setStatus_(err, 'El motivo debe tener al menos 10 letras o números.', false, true);
+        return;
+      }
+      done(text);
+    });
+    backdrop.addEventListener('click', function () { done(null); });
+    document.body.appendChild(backdrop);
+    document.body.appendChild(box);
+    box.querySelector('textarea').focus();
   });
 }
 
@@ -643,7 +715,8 @@ function handleContextCreateTransformer_() {
   checkSerialExists_(serial)
     .then(function (existing) {
       if (existing && existing.site_id === state.currentSiteId) {
-        setStatus_(statusEl, 'Este equipo ya existe — abriéndolo…', true);
+        setStatus_(statusEl, duplicateSerialMessage_(existing), false, true);
+        showToast_(duplicateSerialMessage_(existing), 'warning', 9000);
         selectContextTransformer_(existing.id);
         return Promise.reject({ __handled: true });
       }
@@ -844,7 +917,8 @@ function normalizeNit_(raw) {
   var providedDv = match[2];
   var computedDv = calcularDigitoVerificacionNit_(base);
   if (providedDv !== undefined && Number(providedDv) !== computedDv) {
-    return { ok: false, message: 'El DV no coincide: para ' + base + ' debería ser -' + computedDv };
+    // H-002: «-2» parecía un número negativo; ahora se nombra el dígito de verificación y se muestra el NIT completo.
+    return { ok: false, message: 'El dígito de verificación no coincide: para el NIT ' + base + ' es ' + computedDv + ' (quedaría ' + base + '-' + computedDv + ')' };
   }
   return { ok: true, value: base + '-' + computedDv };
 }
@@ -976,6 +1050,8 @@ function handleCreateSiteSubmit(e) {
   saveDraft_('mya_cache_sites', state.sites);
   renderSites();
   document.getElementById('createSiteForm').reset();
+  var nitHint = document.getElementById('newSiteNitHint'); // H-001: reset() no limpia este aviso y quedaba «Se guardará como…» tras guardar
+  if (nitHint) nitHint.textContent = '';
 
   callApi('createSite', 'POST', payload)
     .then(function () { return callApi('listSites', 'GET', {}); })
@@ -1083,6 +1159,10 @@ function loadDashboardAndShow_() {
 function readFileAsBase64_(fileInput) {
   var file = fileInput.files && fileInput.files[0];
   if (!file) return Promise.resolve(null);
+  // H-022: aviso inmediato (el servidor además revisa el contenido real del archivo).
+  if (/\.(exe|msi|bat|cmd|com|scr|js|vbs|ps1|jar|apk|dll|sh|html?|svg)$/i.test(file.name || '')) {
+    return Promise.reject(new Error('Tipo de archivo no permitido (' + file.name + '). Solo se aceptan PDF, imágenes, documentos de Word/Excel o texto/CSV.'));
+  }
   return new Promise(function (resolve, reject) {
     var reader = new FileReader();
     reader.onload = function () {
@@ -1257,10 +1337,12 @@ document.addEventListener('reset', function () {
 });
 
 /** Certificar Pruebas Eléctricas: si el equipo no tiene foto (o no carga), el servidor responde 409 y se pide confirmación explícita. */
-function certifyElectricalConfirmingPhoto_(payload) {
+function certifyElectricalConfirmingPhoto_(payload, progress) {
   return callApi('certifyElectricalReport', 'POST', payload, 0, { timeoutMs: PDF_TIMEOUT_MS_, noRetry: true }).catch(function (err) {
     if (err && err.status === 409 && /foto del transformador/i.test(err.message || '')) {
+      if (progress && progress.pause) progress.pause('Esperando su confirmación: el equipo no tiene foto…');
       return appConfirm_(err.message + '\n\n¿Generar el informe de todos modos, sin foto del transformador?', 'Generar sin foto').then(function (ok) {
+        if (ok && progress && progress.restart) progress.restart();
         if (!ok) {
           var cancelled = new Error('Generación cancelada: falta la foto del transformador.');
           cancelled.status = 0;
@@ -1289,6 +1371,24 @@ function resolveSiteLabel_(siteId) {
     var found = state.sites.filter(function (s) { return s.id === siteId; })[0];
     return found ? (found.client_name + ' · ' + found.project_name) : 'otro cliente/proyecto';
   });
+}
+
+/** Espejo en pantalla de validateTransformerFields_ del servidor: devuelve el aviso o null. Campos vacíos/NaN no se evalúan (son opcionales). */
+function transformerIncoherentMessage_(d) {
+  function has(n) { return typeof n === 'number' && !isNaN(n); }
+  if (has(d.power) && (d.power <= 0 || d.power > 1000000)) return 'La potencia nominal debe ser mayor a 0 kVA (y razonable): revise el dato.';
+  if (has(d.hv) && (d.hv <= 0 || d.hv > 1000000)) return 'La tensión primaria debe ser mayor a 0 V: revise el dato.';
+  if (has(d.lv) && (d.lv <= 0 || d.lv > 1000000)) return 'La tensión secundaria debe ser mayor a 0 V: revise el dato.';
+  if (d.year) {
+    var maxYear = new Date().getFullYear() + 1, y = Number(d.year);
+    if (!isFinite(y) || Math.floor(y) !== y || y < 1900 || y > maxYear) return 'El año de fabricación debe estar entre 1900 y ' + maxYear + '.';
+  }
+  if (d.taps) {
+    var t = Number(d.taps);
+    if (!isFinite(t) || Math.floor(t) !== t || t < 1 || t > 33) return 'El número de posiciones de TAP debe ser un entero entre 1 y 33.';
+  }
+  if (has(d.impedance) && (d.impedance <= 0 || d.impedance > 30)) return 'La impedancia debe ser un porcentaje mayor a 0 y hasta 30 %: revise el dato.';
+  return null;
 }
 
 function handleCreateTransformerSubmit(e) {
@@ -1339,6 +1439,9 @@ function handleCreateTransformerSubmit(e) {
     setStatus_(status, 'Posición actual del conmutador debe ser un número entre 1 y ' + effectiveTapCount, false, true);
     return;
   }
+  // Datos incoherentes: mismas reglas de sentido físico que el servidor (auditoría QA), para avisar antes de crear el equipo.
+  var incoherent = transformerIncoherentMessage_({ power: power, hv: hv, lv: lv, year: year, taps: tapPositionsRaw, impedance: impedance });
+  if (incoherent) { setStatus_(status, incoherent, false, true); return; }
   // Brief v5.1: un solo envío a la vez — el botón queda deshabilitado con «Guardando…» hasta que el servidor responde,
   // para que una segunda pulsación no duplique el equipo.
   if (state.creatingTransformer) return;
@@ -1451,7 +1554,8 @@ function handleCreateTransformerSubmit(e) {
             // Serie ya registrada: se quita la fila provisional; si es de este mismo cliente/proyecto se abre el equipo existente.
             revertOptimisticTrf_();
             if (err.data.same_site) {
-              showToast_('Este equipo ya existe — abriéndolo…', 'success');
+              // H-003 (auditoría 2026-12-05): aviso claro y duradero; antes era un «success» de 2,8 s que se perdía al abrir el detalle.
+              showToast_(duplicateSerialMessage_(err.data.existing), 'warning', 9000);
               return openTransformer(err.data.existing.id);
             }
             showToast_(err.message, 'error');
@@ -1604,6 +1708,8 @@ function handleEditTransformerSubmit(e) {
   // trae un valor desconocido y no se eligió ninguno, no se manda (no se pisa).
   var editPhaseType = document.getElementById('editTrfPhaseType').value;
   if (editPhaseType) payload.phase_type = editPhaseType;
+  var editIncoherent = transformerIncoherentMessage_({ power: power, hv: hv, lv: lv, year: year, taps: document.getElementById('editTrfTapPositions').value.trim(), impedance: impedance });
+  if (editIncoherent) { setStatus_(statusEl, editIncoherent, false, true); return; }
 
   // El número de posiciones de TAP y la posición del TAP nominal solo se
   // tocan si el técnico diligenció al menos uno de los dos; vacíos = se
@@ -2537,7 +2643,12 @@ function startPdfProgress_(statusEl, message, btn, btnLabel) {
   }
   tick();
   var timer = setInterval(tick, 1000);
-  return function stop() { clearInterval(timer); };
+  function stop() { clearInterval(timer); }
+  // H-009: mientras el usuario debe confirmar algo (p. ej. «generar sin foto») el contador se detiene y vuelve a 0 al confirmar,
+  // para que no cuente como «generando» el tiempo que el sistema solo está esperando una respuesta suya.
+  stop.pause = function (msg) { clearInterval(timer); if (statusEl) setStatus_(statusEl, msg || 'Esperando su confirmación…', false); };
+  stop.restart = function () { clearInterval(timer); started = Date.now(); tick(); timer = setInterval(tick, 1000); };
+  return stop;
 }
 /** Mensaje claro cuando falla o se pasa del tiempo la generación de un PDF (sin reintento automático). */
 function pdfFailureMessage_(err, what) {
@@ -2684,7 +2795,7 @@ function handleGenerateIndividualElectrical_(type) {
     var status = document.getElementById('certifyElectricalStatus');
     setCertifyButtonsDisabled_(true);
     var stopProgress = startPdfProgress_(status, PDF_WAIT_MESSAGE_);
-    certifyElectricalConfirmingPhoto_({ transformer_id: trfId, types: [type] })
+    certifyElectricalConfirmingPhoto_({ transformer_id: trfId, types: [type] }, stopProgress)
       .then(function (data) {
         stopProgress();
         setStatus_(status, (data && data.already_exists ? 'Ya existía un PDF de ' : 'PDF generado: ') + labels[type] + (data && data.consecutivo ? ' — N° ' + data.consecutivo : '') + '.', true);
@@ -2741,24 +2852,29 @@ function handleCertifyAllDrafts_() {
     var trfId = state.currentTransformerId;
     var status = document.getElementById('certifyElectricalStatus');
     setCertifyButtonsDisabled_(true);
-    var done = 0, failed = [], aborted = false;
+    var done = 0, failed = [], warned = [], aborted = false;
     var labelsByType = { TTR: 'TTR', RESISTENCIA_DEVANADOS: 'Devanados', AISLAMIENTO: 'Aislamiento', ACEITE_DIELECTRICO: 'Aceite' };
     drafts.reduce(function (chain, test, i) {
       return chain.then(function () {
         if (aborted) return;
         setStatus_(status, 'Certificando ' + (i + 1) + ' de ' + drafts.length + '… No cierre ni pulse otra vez', false);
         return callApi('certifyTest', 'POST', { id: test.id }, 0, { timeoutMs: 60000, noRetry: true })
-          .then(function () { done++; })
+          .then(function (certData) {
+            done++;
+            if (certData && certData.advertencias && certData.advertencias.length) warned.push((labelsByType[test.test_type] || test.test_type) + ': ' + certData.advertencias.join(' '));
+          })
           .catch(function (err) {
             if (err && (err.status === 402 || err.status === 403)) { aborted = true; return; }
-            failed.push((labelsByType[test.test_type] || test.test_type) + ' (' + fmtDate_(test.created_at) + '): ' + ((err && err.message) || 'error'));
+            var why = (err && err.data && err.data.code === 'AUTOCERT_MOTIVO_REQUERIDO') ? 'la registró o editó usted: certifíquela individualmente con su motivo' : ((err && err.message) || 'error');
+            failed.push((labelsByType[test.test_type] || test.test_type) + ' (' + fmtDate_(test.created_at) + '): ' + why);
           });
       });
     }, Promise.resolve())
       .then(function () {
         if (aborted) { setStatus_(status, '', false); return; }
-        var msg = 'Certificadas ' + done + ' de ' + drafts.length + ' pruebas.' + (failed.length ? ' No se pudieron certificar: ' + failed.join(' · ') : '');
-        setStatus_(status, msg, failed.length === 0, failed.length > 0);
+        var msg = 'Certificadas ' + done + ' de ' + drafts.length + ' pruebas.' + (failed.length ? ' No se pudieron certificar: ' + failed.join(' · ') : '') +
+          (warned.length ? ' Advertencias: ' + warned.join(' · ') : '');
+        setStatus_(status, msg, failed.length === 0 && warned.length === 0, failed.length > 0 || warned.length > 0);
         showToast_(failed.length ? 'Algunas pruebas no se certificaron' : 'Todas las pruebas certificadas', failed.length ? 'warning' : 'success');
         return refreshAfterReport_(trfId);
       })
@@ -2784,11 +2900,29 @@ function runCertifyTest_(testId) {
   // `certified` se pone en true apenas el backend confirma la certificación:
   // un fallo POSTERIOR (refresco de la vista) no es un fallo de certificación.
   var certified = false;
+  var certWarnings = [];
+  var certifyCall_ = function (motivo) {
+    return callApi('certifyTest', 'POST', motivo ? { id: testId, motivo: motivo } : { id: testId }, 0, { timeoutMs: 60000, noRetry: true });
+  };
   Promise.resolve()
-    .then(function () { return callApi('certifyTest', 'POST', { id: testId }, 0, { timeoutMs: 60000, noRetry: true }); })
-    .then(function () {
+    .then(function () { return certifyCall_(null); })
+    // H-015: si el backend dice que la prueba es propia y quien certifica es Administrador, se pide el motivo y se reintenta.
+    .catch(function (err) {
+      if (err && err.status === 409 && err.data && err.data.code === 'AUTOCERT_MOTIVO_REQUERIDO') {
+        stopProgress();
+        return appPrompt_('Usted registró o editó esta prueba. Certificarla usted mismo NO es una revisión independiente y quedará marcada como «Autocertificada».\n\nEscriba el motivo (mínimo 10 letras o números):', 'Autocertificar', 'Ej.: único ingeniero disponible; repetición urgente')
+          .then(function (motivo) {
+            if (!motivo) { var cancel = new Error('Certificación cancelada'); cancel.cancelled = true; throw cancel; }
+            stopProgress = startPdfProgress_(status, 'Certificando la prueba…');
+            return certifyCall_(motivo);
+          });
+      }
+      throw err;
+    })
+    .then(function (certData) {
       stopProgress();
       certified = true;
+      certWarnings = (certData && certData.advertencias) || [];
       return callApi('listTests', 'GET', { transformer_id: state.currentTransformerId });
     })
     .then(function (tests) {
@@ -2797,6 +2931,8 @@ function runCertifyTest_(testId) {
       renderDetail();
       setStatus_(status, '', false); // el aviso «Certificando…» no debe quedar pegado
       showToast_('Prueba certificada', 'success');
+      // Calibración vencida o no verificable: se certificó, pero se deja el aviso a la vista.
+      if (certWarnings.length) setStatus_(status, 'Prueba certificada con advertencia: ' + certWarnings.join(' '), false, true);
     })
     .catch(function (err) {
       if (certified) {
@@ -2807,6 +2943,7 @@ function runCertifyTest_(testId) {
       }
       stopProgress();
       setCertifyButtonsDisabled_(false);
+      if (err && err.cancelled) { setStatus_(status, 'Certificación cancelada: la prueba sigue en Borrador.', false); return; }
       if (err && (err.status === 402 || err.status === 403)) { setStatus_(status, '', false); return; }
       setStatus_(status, 'No se pudo certificar la prueba: ' + ((err && err.message) || 'error desconocido'), false, true);
       showToast_('No se pudo certificar la prueba', 'error');
@@ -2844,7 +2981,7 @@ function runCertifyElectricalReport_() {
   var certifiedTrfId = state.currentTransformerId;
   var certifiedSig = electricalCertifiedSignature_();
   Promise.resolve()
-    .then(function () { return certifyElectricalConfirmingPhoto_({ transformer_id: state.currentTransformerId }); })
+    .then(function () { return certifyElectricalConfirmingPhoto_({ transformer_id: state.currentTransformerId }, stopProgress); })
     .then(function (data) {
       stopProgress();
       certified = true;
@@ -3041,13 +3178,13 @@ function runGenerateYearlyHistoryReport_() {
 /** Rechazo terminal: el registro permanece (nunca se borra), pero nunca
  *  genera PDF ni entra al informe combinado. */
 function handleRejectTest_(testId) {
-  appConfirm_('¿Rechazar esta prueba? Quedará registrada como rechazada de forma permanente.', 'Rechazar').then(function (ok) {
-    if (ok) runRejectTest_(testId);
+  appPrompt_('¿Rechazar esta prueba? Quedará registrada como rechazada de forma permanente, con su usuario, fecha y motivo.\n\nEscriba el motivo del rechazo (mínimo 10 letras o números):', 'Rechazar', 'Ej.: lecturas fuera de rango por mala conexión').then(function (motivo) {
+    if (motivo) runRejectTest_(testId, motivo);
   });
 }
 
-function runRejectTest_(testId) {
-  callApi('rejectTest', 'POST', { id: testId })
+function runRejectTest_(testId, motivo) {
+  callApi('rejectTest', 'POST', { id: testId, motivo: motivo })
     .then(function () {
       return callApi('listTests', 'GET', { transformer_id: state.currentTransformerId });
     })
@@ -3248,14 +3385,31 @@ function formatTestedBy_(test) {
 }
 
 function renderTestDetailBody_(test) {
-  var meta = '<div class="field-note">Técnico: ' + escapeHtml_(formatTestedBy_(test)) +
+  // Se distingue al usuario que DIGITÓ los datos (cuenta con sesión) del operador que realizó la medición (nombre escrito por la persona).
+  var meta = '<div class="field-note">Digitado por: ' + escapeHtml_(test.tested_by || '—') +
+    (test.operador_nombre ? ' &middot; Operador que realizó la medición: ' + escapeHtml_(test.operador_nombre) : '') +
     ' &middot; Instrumento: ' + escapeHtml_(test.instrument_used || '—') + '</div>';
   var estadoCert = test.estado_certificacion || 'Certificada';
   meta += '<div class="field-note"><span class="pill ' + estadoCertificacionPillClass_(estadoCert) + '">' + escapeHtml_(estadoCert) + '</span>';
   if (estadoCert !== 'Borrador' && estadoCert !== 'Histórico' && test.revisado_por) {
-    meta += ' &middot; Revisado por: ' + escapeHtml_(test.revisado_por) + (test.revisado_at ? ' (' + fmtDate_(test.revisado_at) + ')' : '');
+    meta += ' &middot; ' + (estadoCert === 'Rechazada' ? 'Rechazada por: ' : 'Revisado por: ') + escapeHtml_(test.revisado_por) + (test.revisado_at ? ' (' + fmtDate_(test.revisado_at) + ')' : '');
   }
   meta += '</div>';
+  // H-015: una autocertificación NO se presenta como revisión independiente.
+  if (test.autocertificada === true) {
+    meta += '<div class="field-note"><span class="pill warning">Autocertificada</span> Registrada/editada y certificada por la misma persona (' + escapeHtml_(test.revisado_por || '—') + '). No es una revisión independiente. Motivo: ' + escapeHtml_(test.autocert_motivo || '—') + '</div>';
+  }
+  if (estadoCert === 'Rechazada' && test.rechazo_motivo) {
+    meta += '<div class="field-note">Motivo del rechazo: ' + escapeHtml_(test.rechazo_motivo) + '</div>';
+  }
+  if (test.bitacora && test.bitacora.length) {
+    var evLabel = { registro: 'Registró', edicion: 'Editó', certificacion: 'Certificó', rechazo: 'Rechazó' };
+    meta += '<details class="field-note"><summary>Bitácora de la prueba (' + test.bitacora.length + ')</summary>' +
+      test.bitacora.map(function (e) {
+        return '<div>' + escapeHtml_(fmtDate_(e.f)) + ' &middot; ' + escapeHtml_(e.u || '—') + ' &middot; ' + escapeHtml_(evLabel[e.a] || e.a || '') +
+          (e.auto ? ' (autocertificación)' : '') + (e.m ? ' — ' + escapeHtml_(e.m) : '') + (e.cal ? ' — ' + escapeHtml_(e.cal) : '') + '</div>';
+      }).join('') + '</details>';
+  }
   var body;
   if (isHistoric_(test)) body = renderHistoricTestDetail_(test);
   else if (test.test_type === 'TTR') body = renderTtrTestDetail_(test);
@@ -3552,9 +3706,9 @@ function renderPhaseEntries() {
     var r = readings[k];
     return '<div class="phase-entry">' +
       '<div class="ph-name">' + phaseDisplayLabel_(k) + '</div>' +
-      '<div class="field"><label>Relación medida</label><input class="mono" type="number" step="0.001" value="' + r.measuredRatio + '" oninput="updateReading(\'' + k + '\',\'measuredRatio\',this.value)"></div>' +
-      '<div class="field"><label>I. excitación (mA)</label><input class="mono" type="number" step="1" value="' + r.excitationCurrentMa + '" oninput="updateReading(\'' + k + '\',\'excitationCurrentMa\',this.value)"></div>' +
-      '<div class="field"><label>Desviación de fase (&deg;)</label><input class="mono" type="number" step="0.01" value="' + r.phaseDeviationDeg + '" oninput="updateReading(\'' + k + '\',\'phaseDeviationDeg\',this.value)"></div>' +
+      '<div class="field"><label>Relación medida</label><input class="mono" type="number" inputmode="decimal" step="0.001" value="' + r.measuredRatio + '" oninput="updateReading(\'' + k + '\',\'measuredRatio\',this.value)"></div>' +
+      '<div class="field"><label>I. excitación (mA)</label><input class="mono" type="number" inputmode="decimal" step="1" value="' + r.excitationCurrentMa + '" oninput="updateReading(\'' + k + '\',\'excitationCurrentMa\',this.value)"></div>' +
+      '<div class="field"><label>Desviación de fase (&deg;)</label><input class="mono" type="number" inputmode="decimal" step="0.01" value="' + r.phaseDeviationDeg + '" oninput="updateReading(\'' + k + '\',\'phaseDeviationDeg\',this.value)"></div>' +
       renderRepeatToggle_('toggleTtrRepeat_', 'updateTtrNote_', k, r) +
       '</div>';
   }).join('');
@@ -3754,7 +3908,7 @@ function computeTtrPreview(p) {
       return { key: k, measured: measured, theoretical: theoretical, theoState: theoState, errorPercent: null, status: 'pending' };
     }
     var err = ((measured - theoretical) / theoretical) * 100;
-    return { key: k, measured: measured, theoretical: theoretical, theoState: theoState, errorPercent: err, status: Math.abs(err) <= TOLERANCE_PERCENT ? 'APROBADO' : 'RECHAZADO' };
+    return { key: k, measured: measured, theoretical: theoretical, theoState: theoState, errorPercent: err, status: cmpPercent_(Math.abs(err)) <= TOLERANCE_PERCENT ? 'APROBADO' : 'RECHAZADO' };
   });
   var verdict = rows.some(function (r) { return r.status === 'pending'; }) ? 'PENDIENTE'
     : (rows.every(function (r) { return r.status === 'APROBADO'; }) ? 'APROBADO' : 'RECHAZADO');
@@ -4077,16 +4231,20 @@ function updateWrScope_(value) {
     var keys = Object.keys(state.wr.readings).map(Number);
     if (keys.length > 1) {
       var keep = suggestedStartingTap_() || keys[0];
-      if (!confirm('Ya hay datos digitados en ' + keys.length + ' TAPs. ¿Dejar solo el TAP ' + keep + ' (posición actual) y descartar los demás de este formulario?')) {
-        syncWrScopeUI_(); // revierte el <select> a "all", que es lo que sigue siendo cierto
-        return;
-      }
-      var keptReadings = state.wr.readings[keep];
-      state.wr.readings = {};
-      state.wr.readings[keep] = keptReadings;
-      state.wr.currentTap = keep;
-      renderWrTapChips();
-      renderWrPhaseEntries();
+      // Confirmación dentro de la página (el confirm() nativo está bloqueado en navegadores integrados). Hasta que se responda no se cambia nada.
+      appConfirm_('Ya hay datos digitados en ' + keys.length + ' TAPs. ¿Dejar solo el TAP ' + keep + ' (posición actual) y descartar los demás de este formulario?', 'Dejar solo ese TAP').then(function (ok) {
+        if (!ok) { syncWrScopeUI_(); return; } // revierte el <select> a "all", que es lo que sigue siendo cierto
+        var keptReadings = state.wr.readings[keep];
+        state.wr.readings = {};
+        state.wr.readings[keep] = keptReadings;
+        state.wr.currentTap = keep;
+        renderWrTapChips();
+        renderWrPhaseEntries();
+        state.wr.scope = value;
+        syncWrScopeUI_();
+        refreshWindingLight_();
+      });
+      return;
     }
   }
   state.wr.scope = value;
@@ -4105,6 +4263,8 @@ function toggleWrSection_(section) {
   document.getElementById(bodyIds[section]).hidden = !checked;
   document.getElementById(previewIds[section]).hidden = !checked;
   state.wr[section + '_realizado'] = checked;
+  // H-008: el aviso de «falta el secundario/primario» ya no aplica al cambiar las casillas: se limpia hasta el próximo envío.
+  setStatus_(document.getElementById('wrSubmitStatus'), '');
   refreshWinding();
 }
 
@@ -4265,13 +4425,16 @@ function computePhaseUnbalancePreview_(phases) {
   var rows = keys.map(function (k) {
     var dev = avg !== 0 ? ((phases[k].resistanceOhm - avg) / avg) * 100 : 0;
     var absDev = Math.abs(dev);
-    var status = absDev > UNBALANCE_THRESHOLD ? 'RECHAZADO' : (absDev > UNBALANCE_OBSERVE_THRESHOLD ? 'OBSERVADO' : 'APROBADO');
+    var absDevCmp = cmpPercent_(absDev); // H-007: comparar sin el ruido de coma flotante (2,00 % exacto = APROBADO; 5,00 % exacto = OBSERVADO)
+    var status = absDevCmp > UNBALANCE_THRESHOLD ? 'RECHAZADO' : (absDevCmp > UNBALANCE_OBSERVE_THRESHOLD ? 'OBSERVADO' : 'APROBADO');
     return { key: k, value: phases[k].resistanceOhm, deviation: dev, status: status };
   });
   var maxUnbalance = rows.length > 1 ? Math.max.apply(null, rows.map(function (r) { return Math.abs(r.deviation); })) : 0;
   var verdict = rows.some(function (r) { return r.status === 'RECHAZADO'; }) ? 'RECHAZADO'
     : rows.some(function (r) { return r.status === 'OBSERVADO'; }) ? 'OBSERVADO' : 'APROBADO';
-  return { rows: rows, average: avg, maxUnbalance: maxUnbalance, verdict: verdict };
+  // H-023 (mismo defecto que H-018): con alguna fase sin resistencia (> 0) no hay desbalance que calificar; antes salía «APROBADO» en 0 Ω.
+  var pending = values.some(function (v) { return !(v > 0); });
+  return { rows: rows, average: avg, maxUnbalance: maxUnbalance, verdict: verdict, pending: pending };
 }
 
 function computeWindingPreview(p) {
@@ -4299,6 +4462,11 @@ function renderWindingPreview() {
       '<span class="err ' + unbalanceRowCls_(r.status) + '">' + (r.deviation >= 0 ? '+' : '') + r.deviation.toFixed(2) + ' %</span></div>';
   }).join('');
   var banner = document.getElementById('wrVerdictBanner');
+  if (result.pending) {
+    banner.className = 'verdict-banner';
+    banner.innerHTML = 'Veredicto TAP ' + state.wr.currentTap + ': — <span class="tol">digite la resistencia de todas las fases</span>';
+    return;
+  }
   banner.className = 'verdict-banner ' + unbalanceBannerCls_(result.verdict);
   banner.innerHTML = 'Veredicto TAP ' + state.wr.currentTap + ': ' + result.verdict +
     '<span class="tol">desbalance máx. ' + result.maxUnbalance.toFixed(2) + ' % &middot; ≤2% aprobado · 2-5% observado · >5% rechazado</span>';
@@ -4314,6 +4482,11 @@ function renderWindingSecondaryPreview() {
       '<span class="err ' + unbalanceRowCls_(r.status) + '">' + (r.deviation >= 0 ? '+' : '') + r.deviation.toFixed(2) + ' %</span></div>';
   }).join('');
   var banner = document.getElementById('wrSecondaryVerdictBanner');
+  if (result.pending) {
+    banner.className = 'verdict-banner';
+    banner.innerHTML = 'Veredicto secundario: — <span class="tol">digite la resistencia de todas las fases</span>';
+    return;
+  }
   banner.className = 'verdict-banner ' + unbalanceBannerCls_(result.verdict);
   banner.innerHTML = 'Veredicto secundario: ' + result.verdict +
     '<span class="tol">desbalance máx. ' + result.maxUnbalance.toFixed(2) + ' % &middot; ≤2% aprobado · 2-5% observado · >5% rechazado</span>';
@@ -4574,6 +4747,7 @@ function toggleOilSection_(section) {
   var checked = document.getElementById(checkboxIds[section]).checked;
   document.getElementById(bodyIds[section]).hidden = !checked;
   state.oil[section + '_realizado'] = checked;
+  setStatus_(document.getElementById('oilSubmitStatus'), ''); // H-008: mismo criterio que en Devanados
   refreshOil();
 }
 
@@ -4601,8 +4775,9 @@ function calculateOilPreview_(readings) {
       // real, y nunca bloquea el envío — refleja calculateOilAnalysis_ del backend.
       var complete = isNum(rigidez) && isNum(agua) && isNum(acidez) && isNum(tension);
       var fqVerdict, fqSeverity;
-      if ((isNum(acidez) && acidez >= OIL_ACIDEZ_MAX) || (isNum(tension) && tension <= OIL_TENSION_INTERFACIAL_MIN)) { fqVerdict = 'REQUIERE REGENERACIÓN / CAMBIO'; fqSeverity = 3; }
-      else if ((isNum(rigidez) && rigidez <= OIL_RIGIDEZ_MIN) || (isNum(agua) && agua >= OIL_HUMEDAD_MAX)) { fqVerdict = 'REQUIERE TERMOVACÍO'; fqSeverity = 2; }
+      // H-011: criterio inclusivo (igual al PDF y al backend): el valor exactamente igual al límite CUMPLE.
+      if ((isNum(acidez) && acidez > OIL_ACIDEZ_MAX) || (isNum(tension) && tension < OIL_TENSION_INTERFACIAL_MIN)) { fqVerdict = 'REQUIERE REGENERACIÓN / CAMBIO'; fqSeverity = 3; }
+      else if ((isNum(rigidez) && rigidez < OIL_RIGIDEZ_MIN) || (isNum(agua) && agua > OIL_HUMEDAD_MAX)) { fqVerdict = 'REQUIERE TERMOVACÍO'; fqSeverity = 2; }
       else if ((isNum(densidad) && !(densidad >= OIL_DENSIDAD_RANGO.min && densidad < OIL_DENSIDAD_RANGO.max)) || (examenVisual !== '' && !oilExamenVisualCumple_(examenVisual))) { fqVerdict = 'NO APROBADO'; fqSeverity = 2; }
       else { fqVerdict = complete ? 'APROBADO' : 'APROBADO (datos parciales)'; fqSeverity = 1; }
       sections.fisicoquimico = { verdict: fqVerdict, complete: complete };
@@ -5032,18 +5207,25 @@ function computeInsulationPreview() {
     });
     return { rows: simpleRows, verdict: 'REGISTRADO' };
   }
-  var hasMalo = false, hasCuestionable = false;
+  var hasMalo = false, hasCuestionable = false, hasIncompleta = false;
   var rows = keys.map(function (k) {
     var r = state.insulation.combinations[k];
-    var dar = r.r30sMegaohm > 0 ? (r.r60sMegaohm / r.r30sMegaohm) : 0;
-    var ip = r.r60sMegaohm > 0 ? (r.r10minMegaohm / r.r60sMegaohm) : 0;
+    // H-018: una combinación sin sus 3 lecturas (> 0) NO se califica: antes un formulario vacío mostraba «MALO» y «RECHAZADO».
+    var completa = r.r30sMegaohm > 0 && r.r60sMegaohm > 0 && r.r10minMegaohm > 0;
+    if (!completa) {
+      hasIncompleta = true;
+      return { key: k, dar: null, darRating: null, ip: null, ipRating: null };
+    }
+    var dar = r.r60sMegaohm / r.r30sMegaohm;
+    var ip = r.r10minMegaohm / r.r60sMegaohm;
     var dRating = darRating_(dar);
     var iRating = ipRating_(ip);
     if (dRating === 'MALO' || iRating === 'MALO') hasMalo = true;
     if (dRating === 'CUESTIONABLE' || iRating === 'CUESTIONABLE') hasCuestionable = true;
     return { key: k, dar: dar, darRating: dRating, ip: ip, ipRating: iRating };
   });
-  var verdict = hasMalo ? 'RECHAZADO' : (hasCuestionable ? 'OBSERVADO' : 'APROBADO');
+  // Un «MALO» ya es definitivo aunque falten otras combinaciones; lo demás queda PENDIENTE hasta tener todas las lecturas.
+  var verdict = hasMalo ? 'RECHAZADO' : (hasIncompleta ? 'PENDIENTE' : (hasCuestionable ? 'OBSERVADO' : 'APROBADO'));
   return { rows: rows, verdict: verdict };
 }
 
@@ -5061,6 +5243,10 @@ function renderInsulationPreview() {
       return '<div class="preview-row"><span class="phase-name">' + phaseDisplayLabel_(r.key) + '</span>' +
         '<span class="num">' + r.resistenciaValor + ' ' + r.resistenciaUnidad + '</span></div>';
     }
+    if (r.dar === null) {
+      return '<div class="preview-row"><span class="phase-name">' + phaseDisplayLabel_(r.key) + '</span>' +
+        '<span class="num">DAR / IP = —</span><span class="err">faltan lecturas</span></div>';
+    }
     return '<div class="preview-row"><span class="phase-name">' + phaseDisplayLabel_(r.key) + '</span>' +
       '<span class="num">DAR = ' + r.dar.toFixed(2) + '</span>' +
       '<span class="err ' + ratingClass_(r.darRating) + '">' + r.darRating + '</span></div>' +
@@ -5073,8 +5259,8 @@ function renderInsulationPreview() {
     banner.className = 'verdict-banner';
     banner.innerHTML = 'Lecturas registradas (medición puntual, sin DAR/IP)';
   } else {
-    banner.className = 'verdict-banner ' + (result.verdict === 'APROBADO' ? 'success' : result.verdict === 'OBSERVADO' ? 'warning' : 'danger');
-    banner.innerHTML = 'Veredicto: ' + result.verdict;
+    banner.className = 'verdict-banner ' + (result.verdict === 'APROBADO' ? 'success' : result.verdict === 'OBSERVADO' ? 'warning' : result.verdict === 'PENDIENTE' ? '' : 'danger');
+    banner.innerHTML = result.verdict === 'PENDIENTE' ? 'Veredicto: — (digite las 3 lecturas de cada combinación)' : 'Veredicto: ' + result.verdict;
   }
 }
 
@@ -5535,13 +5721,15 @@ function handleEditCalibracionSubmit(e) {
 function handleDeleteCalibracion_(id) {
   var c = state.calibraciones.filter(function (x) { return x.id === id; })[0];
   if (!c) return;
-  if (!confirm('¿Eliminar el instrumento "' + c.modelo + ' · ' + c.numero_serie + '"? Esta acción no se puede deshacer.')) return;
-  callApi('deleteCalibracion', 'POST', { id: id })
-    .then(function () { loadCalibracionesAndRender_(); showToast_('Instrumento eliminado', 'success'); })
-    .catch(function (err) {
-      if (err.status === 402 || err.status === 403) return;
-      appAlert_('No se pudo eliminar: ' + err.message);
-    });
+  appConfirm_('¿Eliminar el instrumento "' + c.modelo + ' · ' + c.numero_serie + '"? Esta acción no se puede deshacer.\n\nSi figura en pruebas certificadas, el sistema no lo elimina para conservar la trazabilidad.', 'Eliminar').then(function (ok) {
+    if (!ok) return;
+    callApi('deleteCalibracion', 'POST', { id: id })
+      .then(function () { loadCalibracionesAndRender_(); showToast_('Instrumento eliminado', 'success'); })
+      .catch(function (err) {
+        if (err.status === 402 || err.status === 403) return;
+        appAlert_('No se pudo eliminar: ' + err.message);
+      });
+  });
 }
 
 // ---------------------------------------------------------------
@@ -5651,7 +5839,7 @@ function renderCommercialView_() {
     '<div class="field" style="min-width:200px;"><label>Vincular a Sitio (opcional)</label><select id="newOfertaSite"><option value="">— sin vincular —</option></select></div>' +
     '<div class="field" style="min-width:180px;"><label>Tipo</label><select id="newOfertaTipo"><option value="OFERTA_DIRECTA">Oferta directa</option><option value="LICITACION_PUBLICA">Licitación pública</option></select></div>' +
     '<div class="field" style="flex:1; min-width:220px;"><label>Descripción / alcance</label><input id="newOfertaDescripcion"></div>' +
-    '<div class="field" style="min-width:150px;"><label>Valor cotizado</label><input class="mono" id="newOfertaValor" type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*"></div>' +
+    '<div class="field" style="min-width:150px;"><label>Valor cotizado (COP)</label><input class="mono" id="newOfertaValor" type="text" inputmode="decimal" placeholder="12.500.000" title="Pesos colombianos. Puede escribir 12500000 o 12.500.000"></div>' +
     '<div class="field" style="min-width:150px;"><label>Fecha de envío</label><input type="date" id="newOfertaFechaEnvio"></div>' +
     '<div class="field" style="min-width:150px;"><label>Fecha de cierre</label><input type="date" id="newOfertaFechaCierre"></div>' +
     '<div class="field" style="min-width:180px;"><label>Responsable</label><input id="newOfertaResponsable"></div>' +
@@ -5716,15 +5904,18 @@ function loadOfertasAndRender_() {
 
 function computeComercialStats_(ofertas) {
   var valueByEstado = { Pendiente: 0, Aprobada: 0, Rechazada: 0, Cierre: 0 };
-  var resolved = 0, approved = 0, responseDaysSum = 0, responseCount = 0;
+  var resolved = 0, approved = 0, cierres = 0, responseDaysSum = 0, responseCount = 0;
 
   ofertas.forEach(function (o) {
     var v = parseFloat(o.valor_cotizado) || 0;
     valueByEstado[o.estado] = (valueByEstado[o.estado] || 0) + v;
-    if (o.estado === 'Aprobada' || o.estado === 'Rechazada' || o.estado === 'Cierre') {
+    // «Cierre» (vencimiento por fecha) NO es una respuesta del cliente ni un rechazo: va a su propio indicador y no entra a la
+    // conversión (decisiones = Aprobada + Rechazada) ni al tiempo promedio de respuesta.
+    if (o.estado === 'Cierre') cierres++;
+    if (o.estado === 'Aprobada' || o.estado === 'Rechazada') {
       resolved++;
       if (o.estado === 'Aprobada') approved++;
-      var endIso = o.estado_changed_at || (o.estado === 'Cierre' ? o.fecha_cierre : null);
+      var endIso = o.estado_changed_at;
       if (endIso && o.fecha_envio) {
         var days = (new Date(endIso) - new Date(o.fecha_envio)) / 86400000;
         if (!isNaN(days) && days >= 0) { responseDaysSum += days; responseCount++; }
@@ -5736,6 +5927,8 @@ function computeComercialStats_(ofertas) {
     valueByEstado: valueByEstado,
     pipelineValue: valueByEstado.Pendiente,
     wonValue: valueByEstado.Aprobada,
+    cierresSinRespuesta: cierres,
+    cierresValue: valueByEstado.Cierre,
     conversionRatePercent: resolved > 0 ? (approved / resolved * 100) : null,
     avgResponseDays: responseCount > 0 ? (responseDaysSum / responseCount) : null
   };
@@ -5758,7 +5951,8 @@ function renderComercialDashboard_() {
     '</div></div>' +
     '<div class="stat-card"><div class="label">Valor en pipeline</div><div class="value num">' + fmtCOP_(stats.pipelineValue) + '</div><div class="delta">Suma de ofertas Pendiente</div></div>' +
     '<div class="stat-card"><div class="label">Valor ganado</div><div class="value num">' + fmtCOP_(stats.wonValue) + '</div><div class="delta">Suma de ofertas Aprobada</div></div>' +
-    '<div class="stat-card"><div class="label">Tasa de conversión</div><div class="value num">' + (stats.conversionRatePercent === null ? '—' : stats.conversionRatePercent.toFixed(1) + ' %') + '</div><div class="delta">Aprobada / resueltas</div></div>' +
+    '<div class="stat-card"><div class="label">Tasa de conversión</div><div class="value num">' + (stats.conversionRatePercent === null ? '—' : stats.conversionRatePercent.toFixed(1) + ' %') + '</div><div class="delta">Aprobadas / (aprobadas + rechazadas); no cuenta los cierres por vencimiento</div></div>' +
+    '<div class="stat-card"><div class="label">Cierres sin respuesta</div><div class="value num">' + stats.cierresSinRespuesta + '</div><div class="delta">Vencieron por fecha, sin decisión del cliente (' + fmtCOP_(stats.cierresValue) + ')</div></div>' +
     '<div class="stat-card"><div class="label">Tiempo prom. de respuesta</div><div class="value num">' + (stats.avgResponseDays === null ? '—' : stats.avgResponseDays.toFixed(1) + ' d') + '</div><div class="delta">Envío &rarr; cambio de estado</div></div>';
 
   renderComercialMonthlyTable_();
@@ -5870,19 +6064,32 @@ function loadGeneralDashboardAndRender_() {
   });
 }
 
+/** «AAAA-MM» de una fecha ISO según la hora de Colombia (UTC-5): a las 8 p. m. del último día del mes UTC ya marca el mes siguiente. */
+function bogotaMonth_(iso) {
+  var ms = Date.parse(iso);
+  if (isNaN(ms)) return '';
+  return new Date(ms - 5 * 3600 * 1000).toISOString().slice(0, 7);
+}
+
 function renderGeneralKpis_(transformers, tests, calibraciones) {
   var row = document.getElementById('generalKpiRow');
   if (!row) return;
   var activeCount = transformers.filter(function (t) { return (t.estado_equipo || 'Activo') === 'Activo'; }).length;
-  var monthPrefix = new Date().toISOString().slice(0, 7);
-  var testsThisMonth = tests.filter(function (t) { return String(t.created_at || '').slice(0, 7) === monthPrefix; }).length;
+  var monthPrefix = bogotaMonth_(new Date().toISOString());
+  // H-020: cuenta las pruebas ENVIADAS este mes (incluye borradores y rechazadas); un registro Histórico no es una prueba de este mes aunque se cargue hoy.
+  var testsThisMonth = tests.filter(function (t) { return !isHistoric_(t) && bogotaMonth_(t.created_at) === monthPrefix; }).length;
   var porVencer = calibraciones.filter(function (c) { return c.estado === 'Por vencer'; }).length;
   var vencidos = calibraciones.filter(function (c) { return c.estado === 'Vencido'; }).length;
 
+  // H-015: el propietario ve cuántas pruebas se certificaron por quien las registró/editó (no son revisión independiente).
+  var autocertMes = tests.filter(function (t) { return t.autocertificada === true && t.revisado_at && bogotaMonth_(t.revisado_at) === monthPrefix; }).length;
+  var autocertCard = state.role === 'Tecnico' ? '' :
+    '<div class="stat-card"><div class="label">Autocertificadas este mes</div><div class="value num">' + autocertMes + '</div><div class="delta">Certificadas por quien las registró; revisar su motivo en el detalle</div></div>';
+
   row.innerHTML =
     '<div class="stat-card"><div class="label">Transformadores activos</div><div class="value num">' + activeCount + '</div><div class="delta">De ' + transformers.length + ' registrados en total</div></div>' +
-    '<div class="stat-card"><div class="label">Pruebas del mes</div><div class="value num">' + testsThisMonth + '</div><div class="delta">TTR + Devanados + Aceite + Aislamiento, mes en curso</div></div>' +
-    '<div class="stat-card"><div class="label">Calibraciones</div><div class="value" style="font-size:15px;">' + porVencer + ' por vencer &middot; ' + vencidos + ' vencidos</div><div class="delta">De ' + calibraciones.length + ' instrumentos en el catálogo</div></div>';
+    '<div class="stat-card"><div class="label">Pruebas del mes</div><div class="value num">' + testsThisMonth + '</div><div class="delta">Enviadas este mes (incluye borradores y rechazadas; sin históricos)</div></div>' +
+    '<div class="stat-card"><div class="label">Calibraciones</div><div class="value" style="font-size:15px;">' + porVencer + ' por vencer &middot; ' + vencidos + ' vencidos</div><div class="delta">De ' + calibraciones.length + ' instrumentos en el catálogo</div></div>' + autocertCard;
 }
 
 function renderGeneralComercialStats_(ofertas) {
@@ -5892,7 +6099,7 @@ function renderGeneralComercialStats_(ofertas) {
   row.innerHTML =
     '<div class="stat-card"><div class="label">Valor en pipeline</div><div class="value num">' + fmtCOP_(stats.pipelineValue) + '</div><div class="delta">Suma de ofertas Pendiente</div></div>' +
     '<div class="stat-card"><div class="label">Valor ganado</div><div class="value num">' + fmtCOP_(stats.wonValue) + '</div><div class="delta">Suma de ofertas Aprobada</div></div>' +
-    '<div class="stat-card"><div class="label">Tasa de conversión</div><div class="value num">' + (stats.conversionRatePercent === null ? '—' : stats.conversionRatePercent.toFixed(1) + ' %') + '</div><div class="delta">Aprobada / resueltas</div></div>';
+    '<div class="stat-card"><div class="label">Tasa de conversión</div><div class="value num">' + (stats.conversionRatePercent === null ? '—' : stats.conversionRatePercent.toFixed(1) + ' %') + '</div><div class="delta">Aprobadas / (aprobadas + rechazadas)</div></div>';
 }
 
 function renderGeneralTestsMonthlyTable_(tests) {
@@ -5900,8 +6107,8 @@ function renderGeneralTestsMonthlyTable_(tests) {
   if (!tbody) return;
   var byMonth = {};
   tests.forEach(function (t) {
-    if (!t.created_at) return;
-    var month = String(t.created_at).slice(0, 7);
+    if (!t.created_at || isHistoric_(t)) return;
+    var month = bogotaMonth_(t.created_at);
     if (!byMonth[month]) byMonth[month] = { TTR: 0, RESISTENCIA_DEVANADOS: 0, ACEITE_DIELECTRICO: 0, AISLAMIENTO: 0 };
     if (byMonth[month][t.test_type] !== undefined) byMonth[month][t.test_type]++;
   });
@@ -5985,6 +6192,10 @@ function handleCreateOfertaSubmit(e) {
   var btn = document.getElementById('createOfertaBtn');
   var cliente = document.getElementById('newOfertaCliente').value.trim();
   if (!cliente) { setStatus_(status, 'El cliente/prospecto es obligatorio', false, true); return; }
+  var valorTxt = document.getElementById('newOfertaValor').value.trim();
+  var valorNum = valorTxt === '' ? null : parseMoneyCOP_(valorTxt);
+  if (valorTxt !== '' && isNaN(valorNum)) { setStatus_(status, 'El valor cotizado no es válido: use solo números, por ejemplo 12500000 o 12.500.000', false, true); return; }
+  if (valorNum !== null && valorNum < 0) { setStatus_(status, 'El valor cotizado no puede ser negativo', false, true); return; }
 
   btn.disabled = true;
   setStatus_(status, 'Creando…', false);
@@ -5996,7 +6207,7 @@ function handleCreateOfertaSubmit(e) {
         site_id: document.getElementById('newOfertaSite').value || null,
         tipo: document.getElementById('newOfertaTipo').value,
         descripcion: document.getElementById('newOfertaDescripcion').value.trim(),
-        valor_cotizado: parseDecimal_(document.getElementById('newOfertaValor').value) || null,
+        valor_cotizado: valorNum || null,
         fecha_envio: document.getElementById('newOfertaFechaEnvio').value || null,
         fecha_cierre: document.getElementById('newOfertaFechaCierre').value || null,
         responsable: document.getElementById('newOfertaResponsable').value.trim()
@@ -6054,10 +6265,27 @@ function openOfertaDetail_(id) {
       '</select>' +
       '<button type="button" class="btn" style="margin-top:8px;" onclick="handleLinkOfertaToSite_()">Vincular (mueve los adjuntos a la carpeta del cliente)</button></div>';
 
+  // Primera decisión: sin motivo. Una decisión ya tomada (Aprobada/Rechazada) solo se reabre o se cambia CON motivo (queda en la bitácora).
   var estadoActionsBlock = oferta.estado_real === 'Pendiente'
     ? '<button type="button" class="btn primary" onclick="handleOfertaEstadoChange_(\'Aprobada\')">Aprobar</button>' +
       '<button type="button" class="btn" onclick="handleOfertaEstadoChange_(\'Rechazada\')">Rechazar</button>'
-    : '';
+    : ((oferta.estado_real === 'Aprobada' || oferta.estado_real === 'Rechazada')
+      ? '<button type="button" class="btn" onclick="handleOfertaEstadoChange_(\'Pendiente\')">Reabrir (volver a Pendiente)</button>' +
+        '<button type="button" class="btn" onclick="handleOfertaEstadoChange_(\'' + (oferta.estado_real === 'Aprobada' ? 'Rechazada' : 'Aprobada') + '\')">Cambiar a ' + (oferta.estado_real === 'Aprobada' ? 'Rechazada' : 'Aprobada') + '</button>' +
+        '<div class="field-note">Cambiar una decisión ya tomada pide un motivo y queda registrado.</div>'
+      : (oferta.estado === 'Cierre' ? '<div class="field-note">Cierre por vencimiento de la fecha: no es una respuesta del cliente. Para reabrirla corrija la fecha de cierre.</div>' : ''));
+
+  var tipoOptions = Object.keys(OFERTA_TIPO_LABELS).map(function (k) { return '<option value="' + escapeHtml_(k) + '"' + (k === oferta.tipo ? ' selected' : '') + '>' + escapeHtml_(OFERTA_TIPO_LABELS[k]) + '</option>'; }).join('');
+  var editBlock = '<details class="field"><summary>Corregir datos de la oferta</summary>' +
+    '<div class="field"><label>Cliente / prospecto</label><input id="editOfertaCliente" value="' + escapeHtml_(oferta.cliente_nombre || '') + '"></div>' +
+    '<div class="field"><label>Tipo</label><select id="editOfertaTipo">' + tipoOptions + '</select></div>' +
+    '<div class="field"><label>Descripción</label><input id="editOfertaDescripcion" value="' + escapeHtml_(oferta.descripcion || '') + '"></div>' +
+    '<div class="field"><label>Valor cotizado (COP)</label><input id="editOfertaValor" inputmode="numeric" value="' + escapeHtml_(oferta.valor_cotizado == null ? '' : String(oferta.valor_cotizado)) + '"></div>' +
+    '<div class="field"><label>Fecha de envío</label><input type="date" id="editOfertaEnvio" value="' + escapeHtml_(String(oferta.fecha_envio || '').slice(0, 10)) + '"></div>' +
+    '<div class="field"><label>Fecha de cierre</label><input type="date" id="editOfertaCierre" value="' + escapeHtml_(String(oferta.fecha_cierre || '').slice(0, 10)) + '"></div>' +
+    '<div class="field"><label>Responsable</label><input id="editOfertaResponsable" value="' + escapeHtml_(oferta.responsable || '') + '"></div>' +
+    '<button type="button" class="btn" onclick="handleSaveOfertaFields_()">Guardar corrección</button>' +
+    '<div class="field-note">Cada cambio queda en la bitácora con el valor anterior, el nuevo, el usuario y la fecha.</div></details>';
 
   var contratoBlock = oferta.estado_real === 'Aprobada'
     ? '<div class="field"><label>Contrato / orden de compra' + (oferta.adjunto_contrato_url ? ' (ya subido, <a href="' + oferta.adjunto_contrato_url + '" target="_blank" rel="noopener">verlo</a>)' : '') + '</label>' +
@@ -6085,6 +6313,7 @@ function openOfertaDetail_(id) {
     '<div class="field"><label>Estado</label><div><span class="pill ' + ofertaEstadoPillClass_(oferta.estado) + '">' + escapeHtml_(oferta.estado) + '</span></div></div>' +
     (estadoActionsBlock ? '<div class="field">' + estadoActionsBlock + '</div>' : '') +
     contratoBlock +
+    editBlock +
     '<div class="field"><label>Bitácora de seguimiento</label>' + bitacoraHtml + '</div>' +
     '<div class="field"><label>Agregar nota</label><input id="ofertaNuevaNota">' +
     '<button type="button" class="btn" style="margin-top:8px;" onclick="handleAddOfertaNota_()">Agregar</button></div>' +
@@ -6117,9 +6346,47 @@ function refreshOfertaDetailAfterChange_() {
 function handleOfertaEstadoChange_(estado) {
   var id = state.currentOfertaId;
   if (!id) return;
+  var oferta = state.ofertas.filter(function (o) { return o.id === id; })[0];
   var statusEl = document.getElementById('ofertaDetailStatus');
+  var decidida = oferta && (oferta.estado_real === 'Aprobada' || oferta.estado_real === 'Rechazada');
+  // Decisión ya tomada: se pide el motivo antes de enviar (el backend también lo exige).
+  var getMotivo = decidida
+    ? appPrompt_((estado === 'Pendiente' ? 'Reabrir la oferta' : 'Cambiar la decisión a ' + estado) + ' (hoy: ' + oferta.estado_real + ').\n\nEscriba el motivo (mínimo 10 letras o números):', 'Confirmar', 'Ej.: el cliente retiró su rechazo por correo')
+    : Promise.resolve('');
+  getMotivo.then(function (motivo) {
+    if (decidida && !motivo) return;
+    setStatus_(statusEl, 'Guardando…', false);
+    var payload = { id: id, estado: estado };
+    if (motivo) payload.motivo = motivo;
+    return callApi('updateOferta', 'POST', payload)
+      .then(function () { refreshOfertaDetailAfterChange_(); })
+      .catch(function (err) {
+        if (err.status !== 402 && err.status !== 403) setStatus_(statusEl, formatNetworkAwareError_(err), false, true);
+      });
+  });
+}
+
+/** Corrección de campos de una oferta: se envían todos y el backend solo registra y escribe los que cambiaron de verdad. */
+function handleSaveOfertaFields_() {
+  var id = state.currentOfertaId;
+  if (!id) return;
+  var statusEl = document.getElementById('ofertaDetailStatus');
+  var cliente = document.getElementById('editOfertaCliente').value.trim();
+  if (!cliente) { setStatus_(statusEl, 'El cliente / prospecto no puede quedar vacío.', false, true); return; }
+  var valorTxt = document.getElementById('editOfertaValor').value.trim();
+  var valor = valorTxt === '' ? '' : parseMoneyCOP_(valorTxt);
+  if (valorTxt !== '' && (isNaN(valor) || valor < 0)) { setStatus_(statusEl, 'El valor cotizado no es un número válido.', false, true); return; }
   setStatus_(statusEl, 'Guardando…', false);
-  callApi('updateOferta', 'POST', { id: id, estado: estado })
+  callApi('updateOferta', 'POST', {
+    id: id,
+    cliente_nombre: cliente,
+    tipo: document.getElementById('editOfertaTipo').value,
+    descripcion: document.getElementById('editOfertaDescripcion').value.trim(),
+    valor_cotizado: valor,
+    fecha_envio: document.getElementById('editOfertaEnvio').value || '',
+    fecha_cierre: document.getElementById('editOfertaCierre').value || '',
+    responsable: document.getElementById('editOfertaResponsable').value.trim()
+  })
     .then(function () { refreshOfertaDetailAfterChange_(); })
     .catch(function (err) {
       if (err.status !== 402 && err.status !== 403) setStatus_(statusEl, formatNetworkAwareError_(err), false, true);
@@ -6161,16 +6428,19 @@ function handleDeleteOferta_() {
   var id = state.currentOfertaId;
   if (!id) return;
   var oferta = state.ofertas.filter(function (o) { return o.id === id; })[0];
-  if (!oferta || !confirm('¿Eliminar la oferta de "' + oferta.cliente_nombre + '"? Esta acción no se puede deshacer.')) return;
-  callApi('deleteOferta', 'POST', { id: id })
-    .then(function () {
-      closeOfertaDetailModal_();
-      loadOfertasAndRender_();
-    })
-    .catch(function (err) {
-      if (err.status === 402 || err.status === 403) return;
-      appAlert_('No se pudo eliminar: ' + err.message);
-    });
+  if (!oferta) return;
+  appConfirm_('¿Eliminar la oferta de "' + oferta.cliente_nombre + '"? Esta acción no se puede deshacer.', 'Eliminar').then(function (ok) {
+    if (!ok) return;
+    callApi('deleteOferta', 'POST', { id: id })
+      .then(function () {
+        closeOfertaDetailModal_();
+        loadOfertasAndRender_();
+      })
+      .catch(function (err) {
+        if (err.status === 402 || err.status === 403) return;
+        appAlert_('No se pudo eliminar: ' + err.message);
+      });
+  });
 }
 
 function handleAddOfertaNota_() {
@@ -6202,7 +6472,15 @@ document.addEventListener('DOMContentLoaded', function () {
   document.getElementById('operatorNameForm').addEventListener('submit', handleOperatorNameSubmit_);
 
   document.querySelectorAll('.nav-item[data-view], .bottom-nav-item[data-view], .action-sheet-item[data-view]').forEach(function (el) {
-    el.addEventListener('click', function () { showView(el.dataset.view); });
+    el.addEventListener('click', function () {
+      // H-014: «Detalle» sin un equipo abierto (p. ej. tras recargar) mostraba una pantalla vacía con botones activos: se lleva a elegir equipo.
+      if (el.dataset.view === 'detail' && !state.currentTransformer) {
+        showToast_('Primero elige un equipo para ver su detalle', 'error');
+        showView(state.currentSiteId ? 'dashboard' : 'sites');
+        return;
+      }
+      showView(el.dataset.view);
+    });
   });
 
   document.getElementById('bottomNavFab').addEventListener('click', function () { openTestActionSheet_(); });

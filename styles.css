@@ -626,6 +626,11 @@ table.matrix-table input:disabled { background: var(--surface-alt); color: var(-
 @media (max-width: 600px) {
   .test-grid, .phase-entry-grid-2col, .phase-entry-grid-3col { grid-template-columns: 1fr; }
 }
+/* H-010: entre 601 y 760 px las 2 columnas (lecturas | vista previa) dejaban a las 3 fases (U/V/W) con ~66 px cada una y se recortaban
+   valores de 3+ dígitos («250» se veía «25(»). Por debajo de 760 px las dos columnas se apilan; U/V/W siguen lado a lado. */
+@media (max-width: 760px) {
+  .test-grid { grid-template-columns: 1fr; }
+}
 
 /* 2026-10-01, a pedido explícito del cliente en vivo: las 3 columnas de fase
    (U/V/W — TTR y Resistencia de Devanados) deben verse SIEMPRE lado a lado,
